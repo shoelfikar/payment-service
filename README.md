@@ -10,6 +10,8 @@ Server gRPC memakai mTLS dan hanya menerima `gateway-service`. `TLS_DIR` harus m
 
 Nanti terhubung ke: gRPC ke `provider-service`, dan Kafka.
 
+`DATABASE_URL` harus menunjuk ke database `payment_payment` dengan user bernama sama. Saat mulai, service menjalankan berkas baru di `migrations/`. Database dan user-nya dibuat oleh `make databases` di payment-platform.
+
 ```bash
 make test
 make lint
