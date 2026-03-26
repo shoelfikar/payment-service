@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"log"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
+	"github.com/shoelfikar/payment-shared/kit/db"
 	"github.com/shoelfikar/payment-shared/kit/rpc"
 )
 
@@ -22,9 +24,17 @@ var callers = rpc.Callers{
 	paymentv1.PaymentService_GetPayment_FullMethodName:    {"gateway-service"},
 }
 
+//go:embed migrations
+var migrations embed.FS
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	pool, err := db.Open(ctx, migrations)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
 	srv, err := newServer()
 	if err != nil {
 		log.Fatal(err)
