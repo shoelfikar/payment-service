@@ -16,6 +16,7 @@ import (
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
 	"github.com/shoelfikar/payment-shared/kit/db"
 	"github.com/shoelfikar/payment-shared/kit/rpc"
+	"github.com/shoelfikar/payment-shared/kit/telemetry"
 )
 
 // callers must name every method. One that is missing refuses everyone.
@@ -30,6 +31,11 @@ var migrations embed.FS
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	flush, err := telemetry.Start(ctx, "payment-service")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer flush()
 	pool, err := db.Open(ctx, migrations)
 	if err != nil {
 		log.Fatal(err)
