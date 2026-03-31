@@ -1,0 +1,222 @@
+package payment
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"log/slog"
+	"time"
+	"uuid"
+
+	"github.com/jackc/pgx/v5"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
+	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
+	"github.com/shoelfikar/payment-shared/kit/events"
+	"github.com/shoelfikar/payment-shared/kit/telemetry"
+)
+
+var (
+	ErrNotFound           = errors.New("payment not found")
+	ErrOrderReferenceUsed = errors.New("order reference already has a payment")
+)
+
+// New is a payment that does not exist yet.
+type New struct {
+	MerchantID, OrderReference string
+	AmountIDR                  int64
+	Attempt                    NewAttempt
+}
+
+// NewAttempt is one try to get a payment paid. TTL is how long the customer can
+// pay it at the provider.
+type NewAttempt struct {
+	Method, Provider string
+	TTL              time.Duration
+}
+
+// All functions below work inside tx, so a caller can store more with them.
+// Call the provider only after tx has been committed.
+
+// Create stores a payment with its first attempt.
+func (r Rules) Create(ctx context.Context, tx pgx.Tx, n New) (*Payment, error) {
+	now, err := clock(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	p := &Payment{
+		ID: uuid.NewV7().String(), MerchantID: n.MerchantID, OrderReference: n.OrderReference, AmountIDR: n.AmountIDR,
+		Status: StatusOpen, CheckoutToken: rand.Text(), CreatedAt: now, ExpiresAt: now.Add(r.PaymentTTL),
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO payments (id, merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (merchant_id, order_reference) DO NOTHING`,
+		p.ID, p.MerchantID, p.OrderReference, p.AmountIDR, p.Status, p.CheckoutToken, p.CreatedAt, p.ExpiresAt)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrOrderReferenceUsed
+	}
+	return p, r.add(ctx, tx, p, n.Attempt, now)
+}
+
+// AddAttempt stores another attempt, or returns ErrNotOpen, ErrLocked or
+// ErrTooManyAttempts.
+func (r Rules) AddAttempt(ctx context.Context, tx pgx.Tx, paymentID string, n NewAttempt) (*Payment, error) {
+	p, now, err := lock(ctx, tx, paymentID)
+	if err != nil {
+		return nil, err
+	}
+	return p, r.add(ctx, tx, p, n, now)
+}
+
+func (r Rules) add(ctx context.Context, tx pgx.Tx, p *Payment, n NewAttempt, now time.Time) error {
+	a := &Attempt{ID: uuid.NewV7().String(), Method: n.Method, Provider: n.Provider, ReferenceID: rand.Text(), ProviderKey: rand.Text(), ExpiresAt: now.Add(n.TTL)}
+	if err := r.start(p, a, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO attempts (id, payment_id, number, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, created_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', '', $9, $10)`,
+		a.ID, p.ID, len(p.Attempts), a.Method, a.Provider, a.ReferenceID, a.ProviderKey, a.Status, a.CreatedAt, a.ExpiresAt); err != nil {
+		return err
+	}
+	return savePayment(ctx, tx, p)
+}
+
+// Record applies what a provider answered about an attempt. An answer that is
+// too old for the current status changes nothing. If the money settles the
+// payment, the event for the merchant is stored too.
+func (r Rules) Record(ctx context.Context, tx pgx.Tx, referenceID string, ans Answer) (*Payment, error) {
+	var paymentID string
+	err := tx.QueryRow(ctx, `SELECT payment_id FROM attempts WHERE reference_id = $1`, referenceID).Scan(&paymentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	p, now, err := lock(ctx, tx, paymentID)
+	if err != nil {
+		return nil, err
+	}
+	var a *Attempt
+	for _, a = range p.Attempts {
+		if a.ReferenceID == referenceID {
+			break
+		}
+	}
+	ctx = telemetry.With(telemetry.With(ctx, "payment_id", p.ID), "attempt_id", a.ID)
+	before := *a
+	res := r.record(p, a, ans, now)
+	if res.refused {
+		slog.WarnContext(ctx, "refused a status change", "from", a.Status, "to", ans.Status, "reason", ans.Reason)
+	}
+	if a.Status != before.Status {
+		slog.InfoContext(ctx, "attempt changed", "from", before.Status, "to", a.Status, "payment", p.Status)
+	}
+	if *a != before {
+		var instruction []byte
+		if a.Instruction != nil {
+			if instruction, err = protojson.Marshal(a.Instruction); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE attempts SET status = $2, not_created_reason = $3, provider_transaction_id = $4, instruction = $5 WHERE id = $1`,
+			a.ID, a.Status, a.Reason, a.TransactionID, instruction); err != nil {
+			return nil, err
+		}
+		if err := savePayment(ctx, tx, p); err != nil {
+			return nil, err
+		}
+	}
+	if v := res.review; v != nil {
+		tag, err := tx.Exec(ctx, `INSERT INTO review_items (id, attempt_id, provider, provider_transaction_id, amount_idr, reason, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (provider, provider_transaction_id) DO NOTHING`,
+			uuid.NewV7().String(), a.ID, a.Provider, v.TransactionID, v.AmountIDR, v.Reason, now)
+		if err != nil {
+			return nil, err
+		}
+		if tag.RowsAffected() > 0 {
+			slog.WarnContext(ctx, "money needs a review", "reason", v.Reason)
+		}
+	}
+	if res.settled {
+		// The ID is the same for every try, so a payment is never announced twice.
+		e := &paymentv1.PaymentEvent{
+			EventId: p.ID + ".paid", PaymentId: p.ID, MerchantId: p.MerchantID, OccurredAt: timestamppb.New(now),
+			Kind: &paymentv1.PaymentEvent_Paid{Paid: &paymentv1.PaymentPaid{OrderReference: p.OrderReference, AmountIdr: p.AmountIDR}},
+		}
+		value, err := proto.Marshal(e)
+		if err != nil {
+			return nil, err
+		}
+		if err := events.Write(ctx, tx, events.Event{ID: e.EventId, Topic: events.PaymentEvents, Key: p.ID, Value: value}); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+// Expire ends the payment if its time is over and no attempt can still be paid.
+func (r Rules) Expire(ctx context.Context, tx pgx.Tx, paymentID string) (*Payment, error) {
+	p, now, err := lock(ctx, tx, paymentID)
+	if err != nil {
+		return nil, err
+	}
+	r.expire(p, now)
+	return p, savePayment(ctx, tx, p)
+}
+
+func savePayment(ctx context.Context, tx pgx.Tx, p *Payment) error {
+	_, err := tx.Exec(ctx, `UPDATE payments SET status = $2, locked_until = $3 WHERE id = $1`, p.ID, p.Status, p.LockedUntil)
+	return err
+}
+
+// lock reads a payment and makes other transactions wait for this one.
+func lock(ctx context.Context, tx pgx.Tx, id string) (*Payment, time.Time, error) {
+	p := &Payment{ID: id}
+	err := tx.QueryRow(ctx, `SELECT merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at, locked_until
+		FROM payments WHERE id = $1 FOR UPDATE`, id).
+		Scan(&p.MerchantID, &p.OrderReference, &p.AmountIDR, &p.Status, &p.CheckoutToken, &p.CreatedAt, &p.ExpiresAt, &p.LockedUntil)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, time.Time{}, ErrNotFound
+	}
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	// These come after the lock, or they could be from before the wait.
+	rows, err := tx.Query(ctx, `SELECT id, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, instruction, created_at, expires_at
+		FROM attempts WHERE payment_id = $1 ORDER BY number`, id)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		a := &Attempt{}
+		var instruction []byte
+		if err := rows.Scan(&a.ID, &a.Method, &a.Provider, &a.ReferenceID, &a.ProviderKey, &a.Status, &a.Reason, &a.TransactionID, &instruction, &a.CreatedAt, &a.ExpiresAt); err != nil {
+			return nil, time.Time{}, err
+		}
+		if instruction != nil {
+			a.Instruction = &commonv1.Instruction{}
+			if err := protojson.Unmarshal(instruction, a.Instruction); err != nil {
+				return nil, time.Time{}, err
+			}
+		}
+		p.Attempts = append(p.Attempts, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, time.Time{}, err
+	}
+	now, err := clock(ctx, tx)
+	return p, now, err
+}
+
+// clock is the time in Postgres, because the clocks of servers can differ.
+func clock(ctx context.Context, tx pgx.Tx) (now time.Time, err error) {
+	err = tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now)
+	return now, err
+}
