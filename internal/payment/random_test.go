@@ -52,12 +52,18 @@ func randomEvents(t *rapid.T, m machine) {
 		a.ends = now + ttl
 		err := m.start(a.method, ttl)
 
+		sent := 0
+		for _, a := range before.Attempts {
+			if a.Reason != NotSent {
+				sent++
+			}
+		}
 		var want error
 		if n := len(attempts); before.Status != StatusOpen || now >= 24*time.Hour {
 			want = ErrNotOpen
 		} else if n > 0 && attempts[n-1].method == "OVO" && now < attempts[n-1].at+17*time.Minute && !attempts[n-1].closed {
 			want = ErrLocked
-		} else if n == 5 {
+		} else if sent == 5 {
 			want = ErrTooManyAttempts
 		}
 		if err != want {

@@ -4,19 +4,27 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
+	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
 	"github.com/shoelfikar/payment-shared/kit/db"
 	"github.com/shoelfikar/payment-shared/kit/rpc"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
+
+	"github.com/shoelfikar/payment-service/internal/payment"
 )
 
 // callers must name every method. One that is missing refuses everyone.
@@ -41,7 +49,16 @@ func main() {
 		log.Fatal(err)
 	}
 	defer pool.Close()
-	srv, err := newServer()
+	rules, err := rulesFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
+	conn, err := rpc.Dial("provider-service:9090")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+	srv, err := newServer(&service{db: pool, rules: rules, provider: providerv1.NewProviderServiceClient(conn)})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -53,6 +70,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	go forgetKeys(ctx, pool)
 	stopped := make(chan error, 2)
 	go func() { stopped <- serve(ctx, web) }()
 	go func() { stopped <- rpc.Serve(ctx, srv, calls) }()
@@ -63,14 +81,48 @@ func main() {
 	}
 }
 
-// newServer returns the gRPC server. Its methods are not written yet and answer
-// Unimplemented.
-func newServer() (*grpc.Server, error) {
+// rulesFromEnv replaces the default limits with the ones that are set.
+func rulesFromEnv() (payment.Rules, error) {
+	r := payment.DefaultRules
+	for name, d := range map[string]*time.Duration{"PAYMENT_TTL": &r.PaymentTTL, "OVO_LOCK": &r.OVOLock} {
+		v := os.Getenv(name)
+		if v == "" {
+			continue
+		}
+		var err error
+		if *d, err = time.ParseDuration(v); err != nil || *d <= 0 {
+			return r, fmt.Errorf("%s must be a duration such as 24h, not %q", name, v)
+		}
+	}
+	if v := os.Getenv("MAX_ATTEMPTS"); v != "" {
+		var err error
+		if r.MaxAttempts, err = strconv.Atoi(v); err != nil || r.MaxAttempts <= 0 {
+			return r, fmt.Errorf("MAX_ATTEMPTS must be a positive number, not %q", v)
+		}
+	}
+	return r, nil
+}
+
+// forgetKeys deletes old idempotency keys until ctx ends.
+func forgetKeys(ctx context.Context, db *pgxpool.Pool) {
+	for {
+		if err := payment.ForgetKeys(ctx, db, 30*24*time.Hour); err != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "cannot delete old idempotency keys", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Hour):
+		}
+	}
+}
+
+func newServer(s *service) (*grpc.Server, error) {
 	srv, err := rpc.NewServer(callers)
 	if err != nil {
 		return nil, err
 	}
-	paymentv1.RegisterPaymentServiceServer(srv, paymentv1.UnimplementedPaymentServiceServer{})
+	paymentv1.RegisterPaymentServiceServer(srv, s)
 	return srv, nil
 }
 
