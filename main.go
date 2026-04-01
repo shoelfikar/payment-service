@@ -21,6 +21,7 @@ import (
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
 	"github.com/shoelfikar/payment-shared/kit/db"
+	"github.com/shoelfikar/payment-shared/kit/events"
 	"github.com/shoelfikar/payment-shared/kit/rpc"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
 
@@ -58,7 +59,8 @@ func main() {
 		log.Fatal(err)
 	}
 	defer conn.Close()
-	srv, err := newServer(&service{db: pool, rules: rules, provider: providerv1.NewProviderServiceClient(conn)})
+	s := &service{db: pool, rules: rules, provider: providerv1.NewProviderServiceClient(conn)}
+	srv, err := newServer(s)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -71,9 +73,13 @@ func main() {
 		log.Fatal(err)
 	}
 	go forgetKeys(ctx, pool)
-	stopped := make(chan error, 2)
+	stopped := make(chan error, 4)
 	go func() { stopped <- serve(ctx, web) }()
 	go func() { stopped <- rpc.Serve(ctx, srv, calls) }()
+	go func() {
+		stopped <- events.Consume(ctx, pool, "payment-service", events.ProviderEvents, s.providerEvent)
+	}()
+	go func() { stopped <- events.Relay(ctx, pool) }()
 	for range cap(stopped) {
 		if err := <-stopped; err != nil {
 			log.Fatal(err)
