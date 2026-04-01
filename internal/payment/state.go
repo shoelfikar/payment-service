@@ -102,11 +102,14 @@ type Rules struct {
 	MaxAttempts int
 	// Grace is how long after its end an attempt can still turn out to be paid.
 	Grace time.Duration
+	// SendTimeout is when an attempt without an answer counts as unknown. It must
+	// be longer than any call to a provider.
+	SendTimeout time.Duration
 }
 
 // DefaultRules has starting values. Only the first and last come from the PRD
 // as they are. The OVO lock is 15 minutes and a margin.
-var DefaultRules = Rules{PaymentTTL: 24 * time.Hour, OVOLock: 17 * time.Minute, MaxAttempts: 5, Grace: 24 * time.Hour}
+var DefaultRules = Rules{PaymentTTL: 24 * time.Hour, OVOLock: 17 * time.Minute, MaxAttempts: 5, Grace: 24 * time.Hour, SendTimeout: 30 * time.Second}
 
 // moves lists the statuses that can follow a status. Paid is not in it, because
 // it can follow all of them: money that arrives is never refused.
@@ -118,12 +121,20 @@ var moves = map[AttemptStatus][]AttemptStatus{
 
 // start adds an attempt that is about to be sent.
 func (r Rules) start(p *Payment, a *Attempt, now time.Time) error {
+	// Attempts that never left us do not count. Otherwise a merchant who repeats
+	// a request while a provider is down would lose the order.
+	sent := 0
+	for _, a := range p.Attempts {
+		if a.Reason != NotSent {
+			sent++
+		}
+	}
 	switch {
 	case p.Status != StatusOpen || !now.Before(p.ExpiresAt):
 		return ErrNotOpen
 	case p.LockedUntil != nil && now.Before(*p.LockedUntil):
 		return ErrLocked
-	case len(p.Attempts) >= r.MaxAttempts:
+	case sent >= r.MaxAttempts:
 		return ErrTooManyAttempts
 	}
 	a.Status, a.CreatedAt = Sending, now

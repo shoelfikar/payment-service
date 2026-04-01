@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -81,7 +82,7 @@ func (s *stored) start(method string, ttl time.Duration) error {
 	n := NewAttempt{Method: method, Provider: "XENDIT", TTL: ttl}
 	p, err := s.tx(func(tx pgx.Tx) (*Payment, error) {
 		if s.id == "" {
-			return DefaultRules.Create(context.Background(), tx, New{MerchantID: "m1", OrderReference: s.order, AmountIDR: amount, Attempt: n})
+			return DefaultRules.Create(context.Background(), tx, New{ID: uuid.NewV7().String(), MerchantID: "m1", OrderReference: s.order, AmountIDR: amount, Attempt: n})
 		}
 		return DefaultRules.AddAttempt(context.Background(), tx, s.id, n)
 	})
@@ -127,7 +128,7 @@ func (s *stored) load() (*Payment, []string, int) {
 		return &Payment{Status: StatusOpen}, nil, 0
 	}
 	p, err := s.tx(func(tx pgx.Tx) (*Payment, error) {
-		p, _, err := lock(context.Background(), tx, s.id)
+		p, _, err := read(context.Background(), tx, s.id, forUpdate)
 		return p, err
 	})
 	if err != nil {

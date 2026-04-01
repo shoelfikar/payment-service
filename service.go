@@ -1,0 +1,163 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
+	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
+	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
+	"github.com/shoelfikar/payment-shared/kit/telemetry"
+
+	"github.com/shoelfikar/payment-service/internal/payment"
+)
+
+// providerTimeout is longer than the 20 seconds that provider-service waits for
+// Xendit, and shorter than Rules.SendTimeout.
+const (
+	providerTimeout = 25 * time.Second
+	storeTimeout    = 5 * time.Second
+)
+
+type service struct {
+	paymentv1.UnimplementedPaymentServiceServer
+	db       *pgxpool.Pool
+	rules    payment.Rules
+	provider providerv1.ProviderServiceClient
+}
+
+func (s *service) CreatePayment(ctx context.Context, r *paymentv1.CreatePaymentRequest) (*paymentv1.CreatePaymentResponse, error) {
+	key := payment.Key{MerchantID: r.GetMerchantId(), Key: r.GetIdempotencyKey(), Hash: r.GetRequestHash()}
+	n := payment.New{
+		OrderReference: r.GetOrderReference(), AmountIDR: r.GetAmountIdr(),
+		Attempt: payment.NewAttempt{Method: strings.TrimPrefix(r.GetMethod().String(), "METHOD_")},
+	}
+	var failed []commonv1.Provider
+	for {
+		var answer *paymentv1.CreatePaymentResponse
+		var p *payment.Payment
+		err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
+			answer, p, err = s.rules.Begin(ctx, tx, key, n)
+			return err
+		})
+		if errors.Is(err, payment.ErrNoProvider) {
+			chosen, err := s.provider.SelectProvider(ctx, &providerv1.SelectProviderRequest{Method: r.GetMethod(), Exclude: failed})
+			if err != nil {
+				slog.WarnContext(ctx, "no provider is available", "err", err)
+				return nil, refuse(codes.Unavailable, paymentv1.ErrorReason_ERROR_REASON_PROVIDERS_UNAVAILABLE, "no provider is available")
+			}
+			n.Attempt.Provider = strings.TrimPrefix(chosen.GetProvider().String(), "PROVIDER_")
+			continue
+		}
+		if err != nil {
+			return nil, s.explain(ctx, key.MerchantID, n.OrderReference, err)
+		}
+		if answer != nil {
+			return answer, nil
+		}
+
+		a := p.Attempts[len(p.Attempts)-1]
+		// The merchant may hang up now, but the attempt must still get its result.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerTimeout+storeTimeout)
+		defer cancel()
+		ctx = telemetry.With(telemetry.With(ctx, "payment_id", p.ID), "attempt_id", a.ID)
+		result := s.send(ctx, p, a)
+		if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
+			answer, err = s.rules.Finish(ctx, tx, key, a.ReferenceID, result)
+			return err
+		}); err != nil {
+			return nil, s.explain(ctx, key.MerchantID, n.OrderReference, err)
+		}
+		if answer != nil {
+			return answer, nil
+		}
+		failed = append(failed, commonv1.Provider(commonv1.Provider_value["PROVIDER_"+a.Provider]))
+		n.Attempt.Provider = ""
+	}
+}
+
+// send calls the provider once. Only a clear answer ends the attempt.
+func (s *service) send(ctx context.Context, p *payment.Payment, a *payment.Attempt) payment.Answer {
+	ctx, cancel := context.WithTimeout(ctx, providerTimeout)
+	defer cancel()
+	res, err := s.provider.CreateTransaction(ctx, &providerv1.CreateTransactionRequest{
+		Provider:    commonv1.Provider(commonv1.Provider_value["PROVIDER_"+a.Provider]),
+		Method:      commonv1.Method(commonv1.Method_value["METHOD_"+a.Method]),
+		ReferenceId: a.ReferenceID, ProviderKey: a.ProviderKey, AmountIdr: p.AmountIDR, ExpiresAt: timestamppb.New(a.ExpiresAt),
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "provider-service gave no answer", "err", err)
+		return payment.Answer{Status: payment.Unknown}
+	}
+	switch res.GetOutcome() {
+	case providerv1.Outcome_OUTCOME_NOT_SENT:
+		return payment.Answer{Status: payment.NotCreated, Reason: payment.NotSent}
+	case providerv1.Outcome_OUTCOME_REJECTED:
+		return payment.Answer{Status: payment.NotCreated, Reason: payment.Rejected}
+	case providerv1.Outcome_OUTCOME_CONFIRMED:
+		t := res.GetTransaction()
+		if t.GetStatus() == providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED {
+			break
+		}
+		return payment.Answer{
+			Status:        payment.AttemptStatus(strings.TrimPrefix(t.GetStatus().String(), "TRANSACTION_STATUS_")),
+			TransactionID: t.GetProviderTransactionId(), AmountIDR: t.GetAmountIdr(), Instruction: t.GetInstruction(),
+		}
+	}
+	return payment.Answer{Status: payment.Unknown}
+}
+
+func (s *service) GetPayment(ctx context.Context, r *paymentv1.GetPaymentRequest) (*paymentv1.GetPaymentResponse, error) {
+	p, err := payment.Get(ctx, s.db, r.GetMerchantId(), r.GetPaymentId())
+	if err != nil {
+		return nil, s.explain(ctx, "", "", err)
+	}
+	return &paymentv1.GetPaymentResponse{Payment: p.Proto()}, nil
+}
+
+// explain turns an error into the gRPC status that gateway-service expects.
+func (s *service) explain(ctx context.Context, merchantID, orderReference string, err error) error {
+	switch {
+	case errors.Is(err, payment.ErrNotFound):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, payment.ErrInProgress):
+		return refuse(codes.Aborted, paymentv1.ErrorReason_ERROR_REASON_REQUEST_IN_PROGRESS, err.Error())
+	case errors.Is(err, payment.ErrKeyReused):
+		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_IDEMPOTENCY_KEY_REUSED, err.Error())
+	case errors.Is(err, payment.ErrOrderReferenceUsed):
+		var id string
+		if err := s.db.QueryRow(ctx, `SELECT id FROM payments WHERE merchant_id = $1 AND order_reference = $2`, merchantID, orderReference).Scan(&id); err != nil {
+			return s.explain(ctx, "", "", err)
+		}
+		return refuse(codes.AlreadyExists, paymentv1.ErrorReason_ERROR_REASON_ORDER_REFERENCE_USED, err.Error(), "payment_id", id)
+	}
+	slog.ErrorContext(ctx, "database error", "err", err)
+	// Postgres answered, and it is not shutting down or out of connections.
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && !strings.HasPrefix(pg.Code, "57") && !strings.HasPrefix(pg.Code, "53") {
+		return status.Error(codes.Internal, "internal error")
+	}
+	return status.Error(codes.Unavailable, "the database is not available")
+}
+
+func refuse(code codes.Code, reason paymentv1.ErrorReason, message string, metadata ...string) error {
+	info := &errdetails.ErrorInfo{Reason: reason.String(), Domain: "payment-service"}
+	if len(metadata) == 2 {
+		info.Metadata = map[string]string{metadata[0]: metadata[1]}
+	}
+	s, err := status.New(code, message).WithDetails(info)
+	if err != nil {
+		return status.Error(code, message)
+	}
+	return s.Err()
+}

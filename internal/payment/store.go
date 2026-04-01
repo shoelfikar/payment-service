@@ -9,6 +9,7 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -26,9 +27,9 @@ var (
 
 // New is a payment that does not exist yet.
 type New struct {
-	MerchantID, OrderReference string
-	AmountIDR                  int64
-	Attempt                    NewAttempt
+	ID, MerchantID, OrderReference string
+	AmountIDR                      int64
+	Attempt                        NewAttempt
 }
 
 // NewAttempt is one try to get a payment paid. TTL is how long the customer can
@@ -48,7 +49,7 @@ func (r Rules) Create(ctx context.Context, tx pgx.Tx, n New) (*Payment, error) {
 		return nil, err
 	}
 	p := &Payment{
-		ID: uuid.NewV7().String(), MerchantID: n.MerchantID, OrderReference: n.OrderReference, AmountIDR: n.AmountIDR,
+		ID: n.ID, MerchantID: n.MerchantID, OrderReference: n.OrderReference, AmountIDR: n.AmountIDR,
 		Status: StatusOpen, CheckoutToken: rand.Text(), CreatedAt: now, ExpiresAt: now.Add(r.PaymentTTL),
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO payments (id, merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at)
@@ -66,7 +67,7 @@ func (r Rules) Create(ctx context.Context, tx pgx.Tx, n New) (*Payment, error) {
 // AddAttempt stores another attempt, or returns ErrNotOpen, ErrLocked or
 // ErrTooManyAttempts.
 func (r Rules) AddAttempt(ctx context.Context, tx pgx.Tx, paymentID string, n NewAttempt) (*Payment, error) {
-	p, now, err := lock(ctx, tx, paymentID)
+	p, now, err := read(ctx, tx, paymentID, forUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +99,7 @@ func (r Rules) Record(ctx context.Context, tx pgx.Tx, referenceID string, ans An
 	if err != nil {
 		return nil, err
 	}
-	p, now, err := lock(ctx, tx, paymentID)
+	p, now, err := read(ctx, tx, paymentID, forUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +163,7 @@ func (r Rules) Record(ctx context.Context, tx pgx.Tx, referenceID string, ans An
 
 // Expire ends the payment if its time is over and no attempt can still be paid.
 func (r Rules) Expire(ctx context.Context, tx pgx.Tx, paymentID string) (*Payment, error) {
-	p, now, err := lock(ctx, tx, paymentID)
+	p, now, err := read(ctx, tx, paymentID, forUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -175,11 +176,30 @@ func savePayment(ctx context.Context, tx pgx.Tx, p *Payment) error {
 	return err
 }
 
-// lock reads a payment and makes other transactions wait for this one.
-func lock(ctx context.Context, tx pgx.Tx, id string) (*Payment, time.Time, error) {
+// Get returns a payment of the merchant.
+func Get(ctx context.Context, db *pgxpool.Pool, merchantID, id string) (p *Payment, err error) {
+	if _, err := uuid.Parse(id); err != nil {
+		return nil, ErrNotFound
+	}
+	// Both queries see the same moment, so a paid attempt never comes with a
+	// payment that is still open.
+	err = pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		p, _, err = read(ctx, tx, id, "")
+		return err
+	})
+	if err == nil && p.MerchantID != merchantID {
+		return nil, ErrNotFound
+	}
+	return p, err
+}
+
+// forUpdate makes other transactions wait for this one.
+const forUpdate = " FOR UPDATE"
+
+func read(ctx context.Context, tx pgx.Tx, id, lock string) (*Payment, time.Time, error) {
 	p := &Payment{ID: id}
 	err := tx.QueryRow(ctx, `SELECT merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at, locked_until
-		FROM payments WHERE id = $1 FOR UPDATE`, id).
+		FROM payments WHERE id = $1`+lock, id).
 		Scan(&p.MerchantID, &p.OrderReference, &p.AmountIDR, &p.Status, &p.CheckoutToken, &p.CreatedAt, &p.ExpiresAt, &p.LockedUntil)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, time.Time{}, ErrNotFound
