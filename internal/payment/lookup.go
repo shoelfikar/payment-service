@@ -16,12 +16,13 @@ type Lookup struct {
 }
 
 // ClaimLookup returns the attempt that waits longest, or nil if none is due.
+// Pending attempts come last, because their customers already have a code.
 // Record sets the time of the next lookup. If the process dies before that,
 // the attempt is due again after a minute.
 func ClaimLookup(ctx context.Context, db *pgxpool.Pool) (*Lookup, error) {
 	l := &Lookup{}
 	err := db.QueryRow(ctx, `UPDATE attempts SET next_lookup_at = clock_timestamp() + interval '1 minute'
-		WHERE id = (SELECT id FROM attempts WHERE next_lookup_at <= clock_timestamp() ORDER BY next_lookup_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+		WHERE id = (SELECT id FROM attempts WHERE next_lookup_at <= clock_timestamp() ORDER BY status = 'PENDING', next_lookup_at LIMIT 1 FOR UPDATE SKIP LOCKED)
 		RETURNING payment_id, id, reference_id, provider, method, status`).
 		Scan(&l.PaymentID, &l.AttemptID, &l.ReferenceID, &l.Provider, &l.Method, &l.Status)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -46,15 +47,17 @@ func (r Rules) nextLookup(a *Attempt, now time.Time) *time.Time {
 		if t := a.UnknownAt.Add(r.ReplaceAfter); now.Before(t) {
 			return &t
 		}
-		switch {
-		case now.Before(a.ExpiresAt):
-			return new(now.Add(time.Minute))
-		case now.Before(a.ExpiresAt.Add(r.Grace)):
-			return new(now.Add(time.Hour))
-		}
-		return new(now.Add(24 * time.Hour))
+	case Pending:
+	default:
+		return nil
 	}
-	return nil
+	switch {
+	case now.Before(a.ExpiresAt):
+		return new(now.Add(time.Minute))
+	case now.Before(a.ExpiresAt.Add(r.Grace)):
+		return new(now.Add(time.Hour))
+	}
+	return new(now.Add(24 * time.Hour))
 }
 
 // lost returns the attempt that needs a replacement, because its result stayed

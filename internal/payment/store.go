@@ -161,6 +161,15 @@ func (r Rules) Record(ctx context.Context, tx pgx.Tx, referenceID string, ans An
 	return p, nil
 }
 
+// Abandoned returns up to limit payments that Expire would end. Its conditions
+// are those of Rules.expire.
+func (r Rules) Abandoned(ctx context.Context, db *pgxpool.Pool, limit int) ([]string, error) {
+	rows, _ := db.Query(ctx, `SELECT id::text FROM payments WHERE status = 'OPEN' AND expires_at <= clock_timestamp() AND NOT EXISTS (
+			SELECT FROM attempts WHERE payment_id = payments.id AND attempts.status IN ('SENDING', 'UNKNOWN', 'PENDING') AND attempts.expires_at + $1::interval > clock_timestamp())
+		ORDER BY expires_at LIMIT $2`, r.Grace, limit)
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
 // Expire ends the payment if its time is over and no attempt can still be paid.
 func (r Rules) Expire(ctx context.Context, tx pgx.Tx, paymentID string) (*Payment, error) {
 	p, now, err := read(ctx, tx, paymentID, forUpdate)

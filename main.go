@@ -73,6 +73,7 @@ func main() {
 		log.Fatal(err)
 	}
 	go forgetKeys(ctx, pool)
+	go s.expirePayments(ctx)
 	stopped := make(chan error, 5)
 	go func() { stopped <- serve(ctx, web) }()
 	go func() { stopped <- rpc.Serve(ctx, srv, calls) }()
