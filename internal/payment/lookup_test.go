@@ -37,6 +37,14 @@ func TestLookupTimes(t *testing.T) {
 	if got := times(&Attempt{Status: Sending, CreatedAt: start}, 1); !slices.Equal(got, []time.Duration{30 * time.Second}) {
 		t.Errorf("sending: %v", got)
 	}
+	pending := &Attempt{Status: Pending, CreatedAt: start, ExpiresAt: start.Add(2*m + time.Second)}
+	want = []time.Duration{m, 2 * m, 3 * m, time.Hour + 3*m}
+	if got := times(pending, len(want)); !slices.Equal(got, want) {
+		t.Errorf("pending: %v, want %v", got, want)
+	}
+	if got := DefaultRules.nextLookup(pending, start.Add(25*time.Hour)).Sub(start); got != 49*time.Hour {
+		t.Errorf("pending a day after the end: %v", got)
+	}
 	for _, s := range []AttemptStatus{Paid, Failed, Expired, NotCreated} {
 		if got := times(&Attempt{Status: s, CreatedAt: start, UnknownAt: &start}, 1); got != nil {
 			t.Errorf("%s: %v", s, got)

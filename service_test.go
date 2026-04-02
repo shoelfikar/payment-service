@@ -239,7 +239,7 @@ func TestService(t *testing.T) {
 			t.Errorf("got %v", first)
 		}
 		p.gone.Store(true) // a replay needs no provider
-		if _, err := pool.Exec(t.Context(), "UPDATE attempts SET status = 'EXPIRED' WHERE id = $1", a.GetId()); err != nil {
+		if _, err := pool.Exec(t.Context(), "UPDATE attempts SET status = 'EXPIRED', next_lookup_at = NULL WHERE id = $1", a.GetId()); err != nil {
 			t.Fatal(err)
 		}
 		// A later attempt, for example from the payment page, changes nothing.

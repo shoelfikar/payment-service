@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -56,12 +57,58 @@ func (s *service) lookups(ctx context.Context) error {
 	}
 }
 
+// expirePayments ends abandoned payments until ctx ends. Every instance may run
+// it.
+func (s *service) expirePayments(ctx context.Context) {
+	for {
+		if err := s.expireAbandoned(ctx); err != nil && ctx.Err() == nil {
+			slog.ErrorContext(ctx, "cannot expire payments", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Minute):
+		}
+	}
+}
+
+func (s *service) expireAbandoned(ctx context.Context) error {
+	const batch = 100
+	for {
+		ids, err := s.rules.Abandoned(ctx, s.db, batch)
+		if err != nil {
+			return err
+		}
+		var failed error
+		for _, id := range ids {
+			var p *payment.Payment
+			if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
+				if p, err = s.rules.Expire(ctx, tx, id); err == nil && p.Status == payment.StatusOpen {
+					err = errors.New("it is still open")
+				}
+				return err
+			}); err != nil {
+				// One broken payment must not stop the others.
+				failed = errors.Join(failed, fmt.Errorf("payment %s: %w", id, err))
+				continue
+			}
+			slog.InfoContext(ctx, "abandoned payment ended", "payment_id", id, "payment", p.Status)
+		}
+		if failed != nil || len(ids) < batch {
+			return failed
+		}
+	}
+}
+
 func (s *service) lookup(ctx context.Context, l *payment.Lookup) error {
 	ctx, span := otel.Tracer("payment-service").Start(ctx, "lookup")
 	defer span.End()
 	ctx = telemetry.With(ctx, "payment_id", l.PaymentID)
 	if err := s.lookupOne(telemetry.With(ctx, "attempt_id", l.AttemptID), l); err != nil {
 		return err
+	}
+	if l.Status == payment.Pending {
+		return nil // the customer has a code
 	}
 	return s.replace(ctx, l.PaymentID)
 }
@@ -70,6 +117,9 @@ func (s *service) lookup(ctx context.Context, l *payment.Lookup) error {
 func (s *service) lookupOne(ctx context.Context, l *payment.Lookup) error {
 	// An error proves nothing, and neither does an attempt without an answer.
 	answers := []payment.Answer{{Status: payment.Unknown}}
+	if l.Status == payment.Pending {
+		answers[0].Status = payment.Pending
+	}
 	if l.Status != payment.Sending {
 		found, err := s.find(ctx, l.Provider, l.Method, l.ReferenceID)
 		switch {

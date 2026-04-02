@@ -10,96 +10,130 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
+	"github.com/shoelfikar/payment-shared/kit/events"
 
 	"github.com/shoelfikar/payment-service/internal/payment"
 )
 
 type createFunc = func(context.Context) (*providerv1.CreateTransactionResponse, error)
 
+type findFunc = func() ([]*providerv1.Transaction, error)
+
+// lookupTest helps the tests of lookups and of ended payments.
+type lookupTest struct{ pool *pgxpool.Pool }
+
+// setup makes a service whose provider answers the creates one by one. The
+// last function also answers all later ones.
+func (k lookupTest) setup(t *testing.T, creates ...createFunc) (*service, *provider) {
+	t.Helper()
+	// Attempts of earlier tests must not reach this provider.
+	if _, err := k.pool.Exec(t.Context(), `UPDATE attempts SET next_lookup_at = '2100-01-01' WHERE next_lookup_at IS NOT NULL`); err != nil {
+		t.Fatal(err)
+	}
+	p := &provider{}
+	p.create = func(ctx context.Context) (*providerv1.CreateTransactionResponse, error) {
+		return creates[min(int(p.creates.Load()), len(creates))-1](ctx)
+	}
+	return &service{db: k.pool, rules: payment.DefaultRules, provider: client{p}}, p
+}
+
+func (k lookupTest) order(t *testing.T, s *service, name string) string {
+	t.Helper()
+	res, err := s.CreatePayment(t.Context(), request("lookup-"+name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.GetPayment().GetId()
+}
+
+func (k lookupTest) advance(t *testing.T, id string, d time.Duration) {
+	t.Helper()
+	for _, q := range []string{
+		`UPDATE payments SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval WHERE id = $1`,
+		`UPDATE attempts SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval, unknown_at = unknown_at - $2::interval, next_lookup_at = next_lookup_at - $2::interval WHERE payment_id = $1`,
+	} {
+		if _, err := k.pool.Exec(t.Context(), q, id, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// due does all lookups whose time has come.
+func (k lookupTest) due(t *testing.T, s *service) (n int) {
+	t.Helper()
+	for {
+		l, err := payment.ClaimLookup(t.Context(), k.pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l == nil {
+			return n
+		}
+		if n++; n > 20 {
+			t.Fatal("the same lookup is always due")
+		}
+		if err := s.lookup(t.Context(), l); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// attempts returns the attempts of a payment, oldest first. "+" means that there
+// is a code to show.
+func (k lookupTest) attempts(t *testing.T, id string) []string {
+	t.Helper()
+	rows, _ := k.pool.Query(t.Context(), `SELECT status || CASE WHEN instruction IS NULL THEN '' ELSE '+' END FROM attempts WHERE payment_id = $1 ORDER BY number`, id)
+	attempts, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return attempts
+}
+
+func (k lookupTest) check(t *testing.T, id, wantPayment string, want ...string) {
+	t.Helper()
+	var got string
+	if err := k.pool.QueryRow(t.Context(), `SELECT status FROM payments WHERE id = $1`, id).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if attempts := k.attempts(t, id); got != wantPayment || !slices.Equal(attempts, want) {
+		t.Errorf("payment %s with %v, want %s with %v", got, attempts, wantPayment, want)
+	}
+}
+
+func (k lookupTest) nothing() ([]*providerv1.Transaction, error) { return nil, nil }
+
+func (k lookupTest) fails() ([]*providerv1.Transaction, error) {
+	return nil, status.Error(codes.Aborted, "xendit is down")
+}
+
+func (k lookupTest) finds(s txStatus) findFunc {
+	return func() ([]*providerv1.Transaction, error) {
+		tx := transaction("pr-"+rand.Text(), s, 10_000)
+		tx.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: "found"}}
+		return []*providerv1.Transaction{tx}, nil
+	}
+}
+
 func TestLookups(t *testing.T) {
 	pool := testDB(t)
+	k := lookupTest{pool}
+	setup, order, advance, due, check := k.setup, k.order, k.advance, k.due, k.check
+	nothing, fails, finds := k.nothing, k.fails, k.finds
 	ambiguous := outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS)
-	// setup makes a service whose provider answers the creates one by one. The
-	// last function also answers all later ones.
-	setup := func(t *testing.T, creates ...createFunc) (*service, *provider) {
+	// parkPending stops the lookups of the replacement, so a test sees only
+	// those of the lost attempt.
+	parkPending := func(t *testing.T, id string) {
 		t.Helper()
-		// Attempts of earlier tests must not reach this provider.
-		if _, err := pool.Exec(t.Context(), `UPDATE attempts SET next_lookup_at = '2100-01-01' WHERE next_lookup_at IS NOT NULL`); err != nil {
+		if _, err := pool.Exec(t.Context(), `UPDATE attempts SET next_lookup_at = '2100-01-01' WHERE payment_id = $1 AND status = 'PENDING'`, id); err != nil {
 			t.Fatal(err)
-		}
-		p := &provider{}
-		p.create = func(ctx context.Context) (*providerv1.CreateTransactionResponse, error) {
-			return creates[min(int(p.creates.Load()), len(creates))-1](ctx)
-		}
-		return &service{db: pool, rules: payment.DefaultRules, provider: client{p}}, p
-	}
-	order := func(t *testing.T, s *service, name string) string {
-		t.Helper()
-		res, err := s.CreatePayment(t.Context(), request("lookup-"+name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return res.GetPayment().GetId()
-	}
-	advance := func(t *testing.T, id string, d time.Duration) {
-		t.Helper()
-		for _, q := range []string{
-			`UPDATE payments SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval WHERE id = $1`,
-			`UPDATE attempts SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval, unknown_at = unknown_at - $2::interval, next_lookup_at = next_lookup_at - $2::interval WHERE payment_id = $1`,
-		} {
-			if _, err := pool.Exec(t.Context(), q, id, d); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	// due does all lookups whose time has come.
-	due := func(t *testing.T, s *service) (n int) {
-		t.Helper()
-		for {
-			l, err := payment.ClaimLookup(t.Context(), pool)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if l == nil {
-				return n
-			}
-			if n++; n > 20 {
-				t.Fatal("the same lookup is always due")
-			}
-			if err := s.lookup(t.Context(), l); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	// check compares the attempts, oldest first. "+" means that there is a code
-	// to show.
-	check := func(t *testing.T, id, wantPayment string, want ...string) {
-		t.Helper()
-		var got string
-		if err := pool.QueryRow(t.Context(), `SELECT status FROM payments WHERE id = $1`, id).Scan(&got); err != nil {
-			t.Fatal(err)
-		}
-		rows, _ := pool.Query(t.Context(), `SELECT status || CASE WHEN instruction IS NULL THEN '' ELSE '+' END FROM attempts WHERE payment_id = $1 ORDER BY number`, id)
-		attempts, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != wantPayment || !slices.Equal(attempts, want) {
-			t.Errorf("payment %s with %v, want %s with %v", got, attempts, wantPayment, want)
-		}
-	}
-	nothing := func() ([]*providerv1.Transaction, error) { return nil, nil }
-	fails := func() ([]*providerv1.Transaction, error) { return nil, status.Error(codes.Aborted, "xendit is down") }
-	finds := func(s txStatus) func() ([]*providerv1.Transaction, error) {
-		return func() ([]*providerv1.Transaction, error) {
-			tx := transaction("pr-"+rand.Text(), s, 10_000)
-			tx.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: "found"}}
-			return []*providerv1.Transaction{tx}, nil
 		}
 	}
 
@@ -116,10 +150,6 @@ func TestLookups(t *testing.T) {
 		p.find = finds(isPending)
 		advance(t, id, time.Second)
 		due(t, s)
-		advance(t, id, time.Hour)
-		if n := due(t, s); n != 0 {
-			t.Errorf("%d lookups after it was found", n)
-		}
 		check(t, id, "OPEN", "PENDING+")
 		var qr string
 		if err := pool.QueryRow(t.Context(), `SELECT instruction->>'qrString' FROM attempts WHERE payment_id = $1`, id).Scan(&qr); err != nil || qr != "found" {
@@ -130,7 +160,7 @@ func TestLookups(t *testing.T) {
 		}
 	})
 
-	for name, find := range map[string]func() ([]*providerv1.Transaction, error){
+	for name, find := range map[string]findFunc{
 		"E31 nothing is found": nothing,
 		"E33 the lookup fails": fails,
 		"E38 unknown status":   finds(isUnknown),
@@ -146,6 +176,7 @@ func TestLookups(t *testing.T) {
 			due(t, s)
 			check(t, id, "OPEN", "UNKNOWN", "PENDING+")
 			// The old attempt is still looked up, but gets only one replacement.
+			parkPending(t, id)
 			before := p.finds.Load()
 			for range 3 {
 				advance(t, id, time.Minute)
@@ -168,7 +199,7 @@ func TestLookups(t *testing.T) {
 
 	t.Run("E34 only an empty answer closes an attempt", func(t *testing.T) {
 		for name, c := range map[string]struct {
-			find func() ([]*providerv1.Transaction, error)
+			find findFunc
 			want string
 		}{"empty": {nothing, "NOT_CREATED"}, "error": {fails, "UNKNOWN"}, "unknown status": {finds(isUnknown), "UNKNOWN"}} {
 			s, p := setup(t, ambiguous)
@@ -206,7 +237,7 @@ func TestLookups(t *testing.T) {
 
 	t.Run("E04 and E05 the process died", func(t *testing.T) {
 		for name, c := range map[string]struct {
-			find func() ([]*providerv1.Transaction, error)
+			find findFunc
 			want []string
 		}{"never sent": {nothing, []string{"UNKNOWN", "PENDING+"}}, "sent": {finds(isPending), []string{"PENDING+"}}} {
 			s, p := setup(t, confirmed)
@@ -343,6 +374,229 @@ func TestLookups(t *testing.T) {
 		advance(t, id, time.Minute)
 		if l, err := payment.ClaimLookup(t.Context(), pool); err != nil || l == nil || l.PaymentID != id {
 			t.Errorf("claimed %v, %v", l, err)
+		}
+	})
+}
+
+// TestClosing moves the time of the database instead of waiting.
+func TestClosing(t *testing.T) {
+	pool := testDB(t)
+	k := lookupTest{pool}
+	expire := func(t *testing.T, s *service) {
+		t.Helper()
+		if err := s.expireAbandoned(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// paidEvents counts what the merchant is told.
+	paidEvents := func(t *testing.T, id string, want int) {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM outbox WHERE key = $1`, id).Scan(&n); err != nil || n != want {
+			t.Errorf("%d events, want %d, %v", n, want, err)
+		}
+	}
+	webhook := func(t *testing.T, s *service, id string) {
+		t.Helper()
+		in := &providerv1.WebhookReceived{EventId: "late." + id, Provider: commonv1.Provider_PROVIDER_XENDIT, Subject: providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT}
+		if err := pool.QueryRow(t.Context(), `SELECT reference_id FROM attempts WHERE payment_id = $1 ORDER BY number LIMIT 1`, id).Scan(&in.ReferenceId); err != nil {
+			t.Fatal(err)
+		}
+		value, err := proto.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		apply, err := s.providerEvent(t.Context(), events.Event{Value: value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pgx.BeginFunc(t.Context(), pool, apply); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("E51 a lost webhook loses no money", func(t *testing.T) {
+		s, p := k.setup(t, confirmed)
+		p.find = k.finds(isPending)
+		id := k.order(t, s, "no webhook")
+		k.advance(t, id, 59*time.Second)
+		if n := k.due(t, s); n != 0 {
+			t.Errorf("%d lookups in the first minute", n)
+		}
+		k.advance(t, id, time.Second)
+		if n := k.due(t, s); n != 1 {
+			t.Errorf("%d lookups after a minute", n)
+		}
+		k.check(t, id, "OPEN", "PENDING+")
+		p.find = k.finds(isPaid)
+		k.advance(t, id, time.Minute)
+		k.due(t, s)
+		k.check(t, id, "PAID", "PAID+")
+		paidEvents(t, id, 1)
+		k.advance(t, id, 100*time.Hour)
+		if n := k.due(t, s); n != 0 {
+			t.Errorf("%d lookups after it was paid", n)
+		}
+	})
+
+	t.Run("a pending attempt survives a lookup without a result", func(t *testing.T) {
+		s, p := k.setup(t, confirmed)
+		id := k.order(t, s, "survives")
+		for _, find := range []findFunc{k.fails, k.nothing, k.finds(isUnknown)} {
+			p.find = find
+			k.advance(t, id, time.Minute)
+			if n := k.due(t, s); n != 1 {
+				t.Errorf("%d lookups", n)
+			}
+			k.check(t, id, "OPEN", "PENDING+")
+		}
+		if n := p.creates.Load(); n != 1 {
+			t.Errorf("%d creates", n)
+		}
+	})
+
+	t.Run("E39 the provider ends an attempt", func(t *testing.T) {
+		s, p := k.setup(t, confirmed)
+		p.find = k.finds(isPending)
+		id := k.order(t, s, "ended")
+		k.advance(t, id, 24*time.Hour-time.Second)
+		k.due(t, s)
+		expire(t, s)
+		k.check(t, id, "OPEN", "PENDING+")
+		// Its time is over, but the provider still waits for the money.
+		k.advance(t, id, time.Minute)
+		k.due(t, s)
+		expire(t, s)
+		k.check(t, id, "OPEN", "PENDING+")
+		p.find = k.finds(isExpired)
+		k.advance(t, id, time.Hour)
+		k.due(t, s)
+		k.check(t, id, "OPEN", "EXPIRED+")
+		expire(t, s)
+		k.check(t, id, "EXPIRED", "EXPIRED+")
+		paidEvents(t, id, 0)
+	})
+
+	// What every kind of last attempt means for a payment without money.
+	for name, c := range map[string]struct {
+		create       createFunc
+		find         findFunc
+		day, twoDays string // the payment after 24 and after 48 hours
+		attempt      string // the first attempt after 48 hours
+	}{
+		"never sent":     {create: outcome(providerv1.Outcome_OUTCOME_NOT_SENT), find: k.nothing, day: "EXPIRED", twoDays: "EXPIRED", attempt: "NOT_CREATED"},
+		"rejected":       {create: outcome(providerv1.Outcome_OUTCOME_REJECTED), find: k.nothing, day: "EXPIRED", twoDays: "EXPIRED", attempt: "NOT_CREATED"},
+		"failed":         {create: confirmed, find: k.finds(isFailed), day: "EXPIRED", twoDays: "EXPIRED", attempt: "FAILED+"},
+		"expired":        {create: confirmed, find: k.finds(isExpired), day: "EXPIRED", twoDays: "EXPIRED", attempt: "EXPIRED+"},
+		"pending":        {create: confirmed, find: k.finds(isPending), day: "OPEN", twoDays: "EXPIRED", attempt: "PENDING+"},
+		"provider down":  {create: confirmed, find: k.fails, day: "OPEN", twoDays: "EXPIRED", attempt: "PENDING+"},
+		"nothing found":  {create: outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS), find: k.nothing, day: "OPEN", twoDays: "EXPIRED", attempt: "NOT_CREATED"},
+		"search is down": {create: outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS), find: k.fails, day: "OPEN", twoDays: "EXPIRED", attempt: "UNKNOWN"},
+	} {
+		for _, late := range []string{"lookup", "webhook"} {
+			t.Run("E64 money comes after the end: "+name+", "+late, func(t *testing.T) {
+				s, p := k.setup(t, c.create)
+				p.find = c.find
+				orderName := "late " + name + late
+				if _, err := s.CreatePayment(t.Context(), request("lookup-"+orderName)); err != nil && name != "never sent" {
+					t.Fatal(err)
+				}
+				var id string
+				if err := pool.QueryRow(t.Context(), `SELECT id FROM payments WHERE order_reference = $1`, "lookup-"+orderName).Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				k.advance(t, id, 24*time.Hour-time.Second)
+				expire(t, s)
+				k.check(t, id, "OPEN", k.attempts(t, id)...)
+				k.advance(t, id, time.Second)
+				k.due(t, s)
+				expire(t, s)
+				k.check(t, id, c.day, k.attempts(t, id)...)
+				k.advance(t, id, 24*time.Hour-2*time.Second)
+				expire(t, s)
+				k.check(t, id, c.day, k.attempts(t, id)...)
+				// The last lookup of the day before may be up to an hour ago.
+				k.advance(t, id, time.Hour+2*time.Second)
+				k.due(t, s)
+				expire(t, s)
+				k.check(t, id, c.twoDays, c.attempt)
+				paidEvents(t, id, 0)
+				creates := p.creates.Load()
+				if _, err := s.CreatePayment(t.Context(), request("lookup-"+orderName)); err != nil || p.creates.Load() != creates {
+					t.Errorf("a repeated request made %d creates, %v", p.creates.Load()-creates, err)
+				}
+
+				p.find = k.finds(isPaid)
+				if late == "webhook" {
+					webhook(t, s, id)
+				} else {
+					k.advance(t, id, 24*time.Hour)
+					k.due(t, s)
+					if c.attempt != "PENDING+" && c.attempt != "UNKNOWN" {
+						k.check(t, id, "EXPIRED", c.attempt) // nobody asks any more
+						return
+					}
+				}
+				if got := k.attempts(t, id); got[0] != "PAID" && got[0] != "PAID+" {
+					t.Errorf("attempts %v", got)
+				}
+				k.check(t, id, "PAID", k.attempts(t, id)...)
+				paidEvents(t, id, 1)
+				expire(t, s)
+				k.check(t, id, "PAID", k.attempts(t, id)...)
+			})
+		}
+	}
+
+	t.Run("one waiting attempt keeps the payment open", func(t *testing.T) {
+		s, p := k.setup(t, outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS), confirmed)
+		p.find = k.fails
+		id := k.order(t, s, "two attempts")
+		k.advance(t, id, 11*time.Second)
+		k.due(t, s)
+		if _, err := pool.Exec(t.Context(), `UPDATE attempts SET status = 'EXPIRED', next_lookup_at = NULL WHERE payment_id = $1 AND number = 2`, id); err != nil {
+			t.Fatal(err)
+		}
+		k.advance(t, id, 47*time.Hour)
+		expire(t, s)
+		k.check(t, id, "OPEN", "UNKNOWN", "EXPIRED+")
+		k.advance(t, id, time.Hour)
+		expire(t, s)
+		k.check(t, id, "EXPIRED", "UNKNOWN", "EXPIRED+")
+	})
+
+	t.Run("unknown attempts come before pending ones", func(t *testing.T) {
+		s, p := k.setup(t, confirmed, outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS))
+		p.find = k.fails
+		pending := k.order(t, s, "waits")
+		k.advance(t, pending, time.Hour)
+		unknown := k.order(t, s, "hurries")
+		k.advance(t, unknown, time.Second)
+		for _, want := range []string{unknown, pending} {
+			if l, err := payment.ClaimLookup(t.Context(), pool); err != nil || l == nil || l.PaymentID != want {
+				t.Errorf("claimed %+v, %v", l, err)
+			}
+		}
+	})
+
+	t.Run("many payments and many workers", func(t *testing.T) {
+		s, _ := k.setup(t, confirmed)
+		if _, err := pool.Exec(t.Context(), `INSERT INTO payments (id, merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at)
+			SELECT gen_random_uuid(), 'many', n::text, 10000, 'OPEN', 'many-' || n, now() - interval '25 hours', now() - interval '1 hour' FROM generate_series(1, 250) n`); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				if err := s.expireAbandoned(t.Context()); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		var open int
+		if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM payments WHERE merchant_id = 'many' AND status <> 'EXPIRED'`).Scan(&open); err != nil || open != 0 {
+			t.Errorf("%d are not expired, %v", open, err)
 		}
 	})
 }
