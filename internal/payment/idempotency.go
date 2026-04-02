@@ -14,6 +14,7 @@ import (
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
+	"github.com/shoelfikar/payment-shared/kit/telemetry"
 )
 
 var (
@@ -74,6 +75,7 @@ func (r Rules) Begin(ctx context.Context, tx pgx.Tx, k Key, n New) (answer *paym
 		return nil, nil, ErrInProgress
 	case a.Status == Sending:
 		// The process that sent it is gone. It may have reached the provider.
+		ctx := telemetry.With(telemetry.With(ctx, "payment_id", p.ID), "attempt_id", a.ID)
 		if p, err = r.Record(ctx, tx, a.ReferenceID, Answer{Status: Unknown}); err != nil {
 			return nil, nil, err
 		}

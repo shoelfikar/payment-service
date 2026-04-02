@@ -70,6 +70,8 @@ type Attempt struct {
 	TransactionID            string
 	Instruction              *commonv1.Instruction
 	CreatedAt, ExpiresAt     time.Time
+	UnknownAt                *time.Time // when it became Unknown
+	NextLookup               *time.Time
 }
 
 // Answer is what the API of a provider says about an attempt.
@@ -105,11 +107,14 @@ type Rules struct {
 	// SendTimeout is when an attempt without an answer counts as unknown. It must
 	// be longer than any call to a provider.
 	SendTimeout time.Duration
+	// ReplaceAfter is how long a result may stay unknown before the customer
+	// gets another attempt.
+	ReplaceAfter time.Duration
 }
 
 // DefaultRules has starting values. Only the first and last come from the PRD
 // as they are. The OVO lock is 15 minutes and a margin.
-var DefaultRules = Rules{PaymentTTL: 24 * time.Hour, OVOLock: 17 * time.Minute, MaxAttempts: 5, Grace: 24 * time.Hour, SendTimeout: 30 * time.Second}
+var DefaultRules = Rules{PaymentTTL: 24 * time.Hour, OVOLock: 17 * time.Minute, MaxAttempts: 5, Grace: 24 * time.Hour, SendTimeout: 30 * time.Second, ReplaceAfter: 10 * time.Second}
 
 // moves lists the statuses that can follow a status. Paid is not in it, because
 // it can follow all of them: money that arrives is never refused.
@@ -138,6 +143,7 @@ func (r Rules) start(p *Payment, a *Attempt, now time.Time) error {
 		return ErrTooManyAttempts
 	}
 	a.Status, a.CreatedAt = Sending, now
+	a.NextLookup = r.nextLookup(a, now)
 	p.Attempts = append(p.Attempts, a)
 	if a.Method == ovo {
 		p.LockedUntil = new(now.Add(r.OVOLock))
@@ -181,6 +187,9 @@ func (r Rules) record(p *Payment, a *Attempt, ans Answer, now time.Time) result 
 		a.Reason = ans.Reason
 	}
 	a.Status = ans.Status
+	if a.Status == Unknown {
+		a.UnknownAt = &now
+	}
 	// Only the newest attempt can own the lock, because a lock stops new ones.
 	if a.Method == ovo && a == p.Attempts[len(p.Attempts)-1] && slices.Contains([]AttemptStatus{Failed, Expired, NotCreated}, a.Status) {
 		p.LockedUntil = nil

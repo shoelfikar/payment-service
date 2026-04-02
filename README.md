@@ -4,7 +4,7 @@ Menyimpan pembayaran, percobaan, refund, dan daftar tinjauan, serta menjalankan 
 
 Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang sebagai submodule di [payment-platform](https://github.com/shoelfikar/payment-platform), yang memuat cara menjalankan seluruh sistem.
 
-> Service ini sedang dibangun. `CreatePayment` dan `GetPayment` sudah melayani QRIS. Webhook sudah bisa melunasi pembayaran. Pencarian berkala untuk hasil yang tidak diketahui dan refund belum ada.
+> Service ini sedang dibangun. `CreatePayment` dan `GetPayment` sudah melayani QRIS. Webhook sudah bisa melunasi pembayaran. Hasil create yang tidak diketahui dicari ke provider. Penutupan pembayaran yang ditinggalkan dan refund belum ada.
 
 Server gRPC memakai mTLS dan hanya menerima `gateway-service`. `TLS_DIR` harus menunjuk ke folder berisi `tls.crt`, `tls.key`, dan `ca.crt`.
 
@@ -14,7 +14,9 @@ Event webhook hanya menunjuk percobaan yang perlu diperiksa. Status dan jumlahny
 
 `DATABASE_URL` harus menunjuk ke database `payment_payment` dengan user bernama sama. Saat mulai, service menjalankan berkas baru di `migrations/`. Database dan user-nya dibuat oleh `make databases` di payment-platform.
 
-`PAYMENT_TTL`, `OVO_LOCK`, dan `MAX_ATTEMPTS` mengatur batas pembayaran. Nilai awalnya 24 jam, 17 menit, dan 5 percobaan.
+Jika respons create hilang, percobaan dicari lewat `reference_id` pada detik ke-1, 2, 4, 8, dan 10. Kode yang ditemukan dipakai tanpa create kedua. Jika tidak ditemukan atau pencariannya error, service membuat percobaan baru, dan percobaan lama tetap dicari karena masih bisa dibayar.
+
+`PAYMENT_TTL`, `OVO_LOCK`, `MAX_ATTEMPTS`, dan `REPLACE_AFTER` mengatur batas pembayaran. Nilai awalnya 24 jam, 17 menit, 5 percobaan, dan 10 detik. `REPLACE_AFTER` adalah lama hasil boleh tidak diketahui sebelum percobaan baru dibuat.
 
 `OTEL_EXPORTER_OTLP_ENDPOINT` adalah alamat penerima trace, misalnya `http://jaeger:4317`. Jika kosong, trace tidak dikirim, tetapi log tetap memuat `trace_id`.
 

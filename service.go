@@ -28,6 +28,9 @@ import (
 const (
 	providerTimeout = 25 * time.Second
 	storeTimeout    = 5 * time.Second
+	// findTimeout is longer than the 5 seconds that provider-service waits for a
+	// search.
+	findTimeout = 10 * time.Second
 )
 
 type service struct {
@@ -52,12 +55,10 @@ func (s *service) CreatePayment(ctx context.Context, r *paymentv1.CreatePaymentR
 			return err
 		})
 		if errors.Is(err, payment.ErrNoProvider) {
-			chosen, err := s.provider.SelectProvider(ctx, &providerv1.SelectProviderRequest{Method: r.GetMethod(), Exclude: failed})
-			if err != nil {
+			if n.Attempt.Provider, err = s.choose(ctx, r.GetMethod(), failed); err != nil {
 				slog.WarnContext(ctx, "no provider is available", "err", err)
 				return nil, refuse(codes.Unavailable, paymentv1.ErrorReason_ERROR_REASON_PROVIDERS_UNAVAILABLE, "no provider is available")
 			}
-			n.Attempt.Provider = strings.TrimPrefix(chosen.GetProvider().String(), "PROVIDER_")
 			continue
 		}
 		if err != nil {

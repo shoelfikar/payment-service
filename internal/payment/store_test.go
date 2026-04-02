@@ -115,7 +115,7 @@ func (s *stored) expire() {
 func (s *stored) advance(d time.Duration) {
 	for _, q := range []string{
 		"UPDATE payments SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval, locked_until = locked_until - $2::interval WHERE id = $1",
-		"UPDATE attempts SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval WHERE payment_id = $1",
+		"UPDATE attempts SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval, unknown_at = unknown_at - $2::interval, next_lookup_at = next_lookup_at - $2::interval WHERE payment_id = $1",
 	} {
 		if _, err := s.pool.Exec(context.Background(), q, s.id, d); err != nil {
 			s.t.Fatal(err)

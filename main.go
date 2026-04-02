@@ -73,13 +73,14 @@ func main() {
 		log.Fatal(err)
 	}
 	go forgetKeys(ctx, pool)
-	stopped := make(chan error, 4)
+	stopped := make(chan error, 5)
 	go func() { stopped <- serve(ctx, web) }()
 	go func() { stopped <- rpc.Serve(ctx, srv, calls) }()
 	go func() {
 		stopped <- events.Consume(ctx, pool, "payment-service", events.ProviderEvents, s.providerEvent)
 	}()
 	go func() { stopped <- events.Relay(ctx, pool) }()
+	go func() { stopped <- s.lookups(ctx) }()
 	for range cap(stopped) {
 		if err := <-stopped; err != nil {
 			log.Fatal(err)
@@ -90,7 +91,7 @@ func main() {
 // rulesFromEnv replaces the default limits with the ones that are set.
 func rulesFromEnv() (payment.Rules, error) {
 	r := payment.DefaultRules
-	for name, d := range map[string]*time.Duration{"PAYMENT_TTL": &r.PaymentTTL, "OVO_LOCK": &r.OVOLock} {
+	for name, d := range map[string]*time.Duration{"PAYMENT_TTL": &r.PaymentTTL, "OVO_LOCK": &r.OVOLock, "REPLACE_AFTER": &r.ReplaceAfter} {
 		v := os.Getenv(name)
 		if v == "" {
 			continue

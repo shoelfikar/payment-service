@@ -121,15 +121,32 @@ func (p *provider) FindTransactions(context.Context, *providerv1.FindTransaction
 
 type client struct{ *provider }
 
+// limited fails a call that could wait forever.
+func limited(ctx context.Context) error {
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("this call has no deadline")
+	}
+	return nil
+}
+
 func (c client) SelectProvider(ctx context.Context, r *providerv1.SelectProviderRequest, _ ...grpc.CallOption) (*providerv1.SelectProviderResponse, error) {
+	if err := limited(ctx); err != nil {
+		return nil, err
+	}
 	return c.provider.SelectProvider(ctx, r)
 }
 
 func (c client) CreateTransaction(ctx context.Context, r *providerv1.CreateTransactionRequest, _ ...grpc.CallOption) (*providerv1.CreateTransactionResponse, error) {
+	if err := limited(ctx); err != nil {
+		return nil, err
+	}
 	return c.provider.CreateTransaction(ctx, r)
 }
 
 func (c client) FindTransactions(ctx context.Context, r *providerv1.FindTransactionsRequest, _ ...grpc.CallOption) (*providerv1.FindTransactionsResponse, error) {
+	if err := limited(ctx); err != nil {
+		return nil, err
+	}
 	return c.provider.FindTransactions(ctx, r)
 }
 
@@ -563,12 +580,13 @@ func TestRulesFromEnv(t *testing.T) {
 	t.Setenv("PAYMENT_TTL", "12h")
 	t.Setenv("OVO_LOCK", "20m")
 	t.Setenv("MAX_ATTEMPTS", "3")
+	t.Setenv("REPLACE_AFTER", "15s")
 	want := payment.DefaultRules
-	want.PaymentTTL, want.OVOLock, want.MaxAttempts = 12*time.Hour, 20*time.Minute, 3
+	want.PaymentTTL, want.OVOLock, want.MaxAttempts, want.ReplaceAfter = 12*time.Hour, 20*time.Minute, 3, 15*time.Second
 	if r, err := rulesFromEnv(); err != nil || r != want {
 		t.Errorf("got %v, %v", r, err)
 	}
-	for name, v := range map[string]string{"PAYMENT_TTL": "24", "OVO_LOCK": "-1m", "MAX_ATTEMPTS": "0"} {
+	for name, v := range map[string]string{"PAYMENT_TTL": "24", "OVO_LOCK": "-1m", "MAX_ATTEMPTS": "0", "REPLACE_AFTER": "10"} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, v)
 			if r, err := rulesFromEnv(); err == nil {
