@@ -63,7 +63,7 @@ func randomEvents(t *rapid.T, m machine) {
 			want = ErrNotOpen
 		} else if n > 0 && attempts[n-1].method == "OVO" && now < attempts[n-1].at+17*time.Minute && !attempts[n-1].closed {
 			want = ErrLocked
-		} else if sent == 5 {
+		} else if sent >= 5 { // money for an attempt that was "not sent" makes it six
 			want = ErrTooManyAttempts
 		}
 		if err != want {
