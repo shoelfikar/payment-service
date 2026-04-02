@@ -202,6 +202,23 @@ func Get(ctx context.Context, db *pgxpool.Pool, merchantID, id string) (p *Payme
 	return p, err
 }
 
+// GetByToken returns the payment of a payment page.
+func GetByToken(ctx context.Context, db *pgxpool.Pool, token string) (p *Payment, err error) {
+	err = pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var id string
+		err := tx.QueryRow(ctx, `SELECT id FROM payments WHERE checkout_token = $1`, token).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		p, _, err = read(ctx, tx, id, "")
+		return err
+	})
+	return p, err
+}
+
 // forUpdate makes other transactions wait for this one.
 const forUpdate = " FOR UPDATE"
 

@@ -122,6 +122,14 @@ func (s *service) GetPayment(ctx context.Context, r *paymentv1.GetPaymentRequest
 	return &paymentv1.GetPaymentResponse{Payment: p.Proto()}, nil
 }
 
+func (s *service) GetCheckout(ctx context.Context, r *paymentv1.GetCheckoutRequest) (*paymentv1.GetCheckoutResponse, error) {
+	p, err := payment.GetByToken(ctx, s.db, r.GetCheckoutToken())
+	if err != nil {
+		return nil, s.explain(ctx, "", "", err)
+	}
+	return &paymentv1.GetCheckoutResponse{Payment: p.Proto()}, nil
+}
+
 // explain turns an error into the gRPC status that gateway-service expects.
 func (s *service) explain(ctx context.Context, merchantID, orderReference string, err error) error {
 	switch {

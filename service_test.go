@@ -259,6 +259,15 @@ func TestService(t *testing.T) {
 		if err != nil || got.GetPayment().GetAttempts()[0].GetStatus() != paymentv1.AttemptStatus_ATTEMPT_STATUS_EXPIRED {
 			t.Errorf("the payment itself must be current: %v, %v", got, err)
 		}
+		page, err := s.GetCheckout(t.Context(), &paymentv1.GetCheckoutRequest{CheckoutToken: first.GetPayment().GetCheckoutToken()})
+		if err != nil || !proto.Equal(page.GetPayment(), got.GetPayment()) {
+			t.Errorf("payment page: got %v, %v", page, err)
+		}
+		for _, token := range []string{"", "NOSUCHTOKEN", first.GetPayment().GetId()} {
+			if page, err := s.GetCheckout(t.Context(), &paymentv1.GetCheckoutRequest{CheckoutToken: token}); status.Code(err) != codes.NotFound {
+				t.Errorf("token %q: got %v, %v", token, page, err)
+			}
+		}
 		for _, r := range []*paymentv1.GetPaymentRequest{
 			{MerchantId: "m2", PaymentId: first.GetPayment().GetId()},
 			{MerchantId: "m1", PaymentId: "00000000-0000-0000-0000-000000000000"},

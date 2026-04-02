@@ -32,6 +32,7 @@ import (
 var callers = rpc.Callers{
 	paymentv1.PaymentService_CreatePayment_FullMethodName: {"gateway-service"},
 	paymentv1.PaymentService_GetPayment_FullMethodName:    {"gateway-service"},
+	paymentv1.PaymentService_GetCheckout_FullMethodName:   {"gateway-service"},
 }
 
 //go:embed migrations
