@@ -93,6 +93,8 @@ type provider struct {
 	providerv1.UnimplementedProviderServiceServer
 	create  func(context.Context) (*providerv1.CreateTransactionResponse, error)
 	creates atomic.Int32
+	find    func() ([]*providerv1.Transaction, error)
+	finds   atomic.Int32
 	gone    atomic.Bool // SelectProvider finds nothing
 }
 
@@ -109,6 +111,12 @@ func (p *provider) CreateTransaction(ctx context.Context, r *providerv1.CreateTr
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
 	}
 	return p.create(ctx)
+}
+
+func (p *provider) FindTransactions(context.Context, *providerv1.FindTransactionsRequest) (*providerv1.FindTransactionsResponse, error) {
+	p.finds.Add(1)
+	found, err := p.find()
+	return &providerv1.FindTransactionsResponse{Transactions: found}, err
 }
 
 type client struct{ *provider }
@@ -160,9 +168,9 @@ func wantRefused(t *testing.T, err error, code codes.Code, want paymentv1.ErrorR
 	}
 }
 
-// TestService needs Docker. It is skipped only if there is none and DOCKER_HOST
+// testDB needs Docker. It skips the test only if there is none and DOCKER_HOST
 // does not ask for one.
-func TestService(t *testing.T) {
+func testDB(t *testing.T) *pgxpool.Pool {
 	if os.Getenv("DOCKER_HOST") == "" {
 		testcontainers.SkipIfProviderIsNotHealthy(t)
 	}
@@ -181,6 +189,11 @@ func TestService(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
+	return pool
+}
+
+func TestService(t *testing.T) {
+	pool := testDB(t)
 	start := func(create func(context.Context) (*providerv1.CreateTransactionResponse, error)) (*service, *provider) {
 		p := &provider{create: create}
 		return &service{db: pool, rules: payment.DefaultRules, provider: client{p}}, p
@@ -418,7 +431,7 @@ func TestService(t *testing.T) {
 		calls(t, p, 0)
 	})
 
-	t.Run("killed before the provider answers", func(t *testing.T) { killed(t, url) })
+	t.Run("killed before the provider answers", func(t *testing.T) { killed(t, os.Getenv("DATABASE_URL")) })
 }
 
 func slow(ctx context.Context) (*providerv1.CreateTransactionResponse, error) {

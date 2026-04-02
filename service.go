@@ -106,13 +106,8 @@ func (s *service) send(ctx context.Context, p *payment.Payment, a *payment.Attem
 	case providerv1.Outcome_OUTCOME_REJECTED:
 		return payment.Answer{Status: payment.NotCreated, Reason: payment.Rejected}
 	case providerv1.Outcome_OUTCOME_CONFIRMED:
-		t := res.GetTransaction()
-		if t.GetStatus() == providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED {
-			break
-		}
-		return payment.Answer{
-			Status:        payment.AttemptStatus(strings.TrimPrefix(t.GetStatus().String(), "TRANSACTION_STATUS_")),
-			TransactionID: t.GetProviderTransactionId(), AmountIDR: t.GetAmountIdr(), Instruction: t.GetInstruction(),
+		if a, ok := toAnswer(res.GetTransaction()); ok {
+			return a
 		}
 	}
 	return payment.Answer{Status: payment.Unknown}
