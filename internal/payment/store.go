@@ -17,7 +17,6 @@ import (
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
 	"github.com/shoelfikar/payment-shared/kit/events"
-	"github.com/shoelfikar/payment-shared/kit/telemetry"
 )
 
 var (
@@ -79,9 +78,9 @@ func (r Rules) add(ctx context.Context, tx pgx.Tx, p *Payment, n NewAttempt, now
 	if err := r.start(p, a, now); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO attempts (id, payment_id, number, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', '', $9, $10)`,
-		a.ID, p.ID, len(p.Attempts), a.Method, a.Provider, a.ReferenceID, a.ProviderKey, a.Status, a.CreatedAt, a.ExpiresAt); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO attempts (id, payment_id, number, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, created_at, expires_at, next_lookup_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', '', $9, $10, $11)`,
+		a.ID, p.ID, len(p.Attempts), a.Method, a.Provider, a.ReferenceID, a.ProviderKey, a.Status, a.CreatedAt, a.ExpiresAt, a.NextLookup); err != nil {
 		return err
 	}
 	return savePayment(ctx, tx, p)
@@ -89,7 +88,8 @@ func (r Rules) add(ctx context.Context, tx pgx.Tx, p *Payment, n NewAttempt, now
 
 // Record applies what a provider answered about an attempt. An answer that is
 // too old for the current status changes nothing. If the money settles the
-// payment, the event for the merchant is stored too.
+// payment, the event for the merchant is stored too. The caller puts the IDs of
+// the payment and the attempt in ctx for the log.
 func (r Rules) Record(ctx context.Context, tx pgx.Tx, referenceID string, ans Answer) (*Payment, error) {
 	var paymentID string
 	err := tx.QueryRow(ctx, `SELECT payment_id FROM attempts WHERE reference_id = $1`, referenceID).Scan(&paymentID)
@@ -109,9 +109,9 @@ func (r Rules) Record(ctx context.Context, tx pgx.Tx, referenceID string, ans An
 			break
 		}
 	}
-	ctx = telemetry.With(telemetry.With(ctx, "payment_id", p.ID), "attempt_id", a.ID)
 	before := *a
 	res := r.record(p, a, ans, now)
+	a.NextLookup = r.nextLookup(a, now)
 	if res.refused {
 		slog.WarnContext(ctx, "refused a status change", "from", a.Status, "to", ans.Status, "reason", ans.Reason)
 	}
@@ -125,8 +125,8 @@ func (r Rules) Record(ctx context.Context, tx pgx.Tx, referenceID string, ans An
 				return nil, err
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE attempts SET status = $2, not_created_reason = $3, provider_transaction_id = $4, instruction = $5 WHERE id = $1`,
-			a.ID, a.Status, a.Reason, a.TransactionID, instruction); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE attempts SET status = $2, not_created_reason = $3, provider_transaction_id = $4, instruction = $5, unknown_at = $6, next_lookup_at = $7 WHERE id = $1`,
+			a.ID, a.Status, a.Reason, a.TransactionID, instruction, a.UnknownAt, a.NextLookup); err != nil {
 			return nil, err
 		}
 		if err := savePayment(ctx, tx, p); err != nil {
@@ -208,7 +208,7 @@ func read(ctx context.Context, tx pgx.Tx, id, lock string) (*Payment, time.Time,
 		return nil, time.Time{}, err
 	}
 	// These come after the lock, or they could be from before the wait.
-	rows, err := tx.Query(ctx, `SELECT id, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, instruction, created_at, expires_at
+	rows, err := tx.Query(ctx, `SELECT id, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, instruction, created_at, expires_at, unknown_at, next_lookup_at
 		FROM attempts WHERE payment_id = $1 ORDER BY number`, id)
 	if err != nil {
 		return nil, time.Time{}, err
@@ -217,7 +217,7 @@ func read(ctx context.Context, tx pgx.Tx, id, lock string) (*Payment, time.Time,
 	for rows.Next() {
 		a := &Attempt{}
 		var instruction []byte
-		if err := rows.Scan(&a.ID, &a.Method, &a.Provider, &a.ReferenceID, &a.ProviderKey, &a.Status, &a.Reason, &a.TransactionID, &instruction, &a.CreatedAt, &a.ExpiresAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.Method, &a.Provider, &a.ReferenceID, &a.ProviderKey, &a.Status, &a.Reason, &a.TransactionID, &instruction, &a.CreatedAt, &a.ExpiresAt, &a.UnknownAt, &a.NextLookup); err != nil {
 			return nil, time.Time{}, err
 		}
 		if instruction != nil {

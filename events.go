@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"google.golang.org/protobuf/proto"
 
-	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
 	"github.com/shoelfikar/payment-shared/kit/events"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
@@ -42,13 +41,10 @@ func (s *service) providerEvent(ctx context.Context, e events.Event) (func(pgx.T
 		return nil, err
 	}
 	ctx = telemetry.With(telemetry.With(ctx, "payment_id", paymentID), "attempt_id", attemptID)
-	res, err := s.provider.FindTransactions(ctx, &providerv1.FindTransactionsRequest{
-		Provider: in.GetProvider(), Method: commonv1.Method(commonv1.Method_value["METHOD_"+method]), ReferenceId: in.GetReferenceId(),
-	})
+	answers, err := s.find(ctx, provider, method, in.GetReferenceId())
 	if err != nil {
 		return nil, err
 	}
-	answers := toAnswers(res.GetTransactions())
 	if len(answers) == 0 {
 		return nil, errors.New("the provider sent a webhook but does not know the payment")
 	}
