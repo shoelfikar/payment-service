@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"log/slog"
+	"maps"
+	"slices"
 	"time"
 	"uuid"
 
@@ -186,7 +188,16 @@ func savePayment(ctx context.Context, tx pgx.Tx, p *Payment) error {
 }
 
 // Get returns a payment of the merchant.
-func Get(ctx context.Context, db *pgxpool.Pool, merchantID, id string) (p *Payment, err error) {
+func Get(ctx context.Context, db *pgxpool.Pool, merchantID, id string) (*Payment, error) {
+	p, err := GetAny(ctx, db, id)
+	if err == nil && p.MerchantID != merchantID {
+		return nil, ErrNotFound
+	}
+	return p, err
+}
+
+// GetAny returns a payment of any merchant.
+func GetAny(ctx context.Context, db *pgxpool.Pool, id string) (p *Payment, err error) {
 	if _, err := uuid.Parse(id); err != nil {
 		return nil, ErrNotFound
 	}
@@ -196,10 +207,47 @@ func Get(ctx context.Context, db *pgxpool.Pool, merchantID, id string) (p *Payme
 		p, _, err = read(ctx, tx, id, "")
 		return err
 	})
-	if err == nil && p.MerchantID != merchantID {
-		return nil, ErrNotFound
-	}
 	return p, err
+}
+
+// Filter chooses payments. An empty field matches everything.
+type Filter struct {
+	Status           Status
+	Method, Provider string // one attempt must match both
+	After            string // the ID of the last payment of the page before
+}
+
+// List returns up to limit payments, newest first, and whether there are more.
+func List(ctx context.Context, db *pgxpool.Pool, f Filter, limit int) (page []*Payment, more bool, err error) {
+	var after *string
+	if f.After != "" {
+		if _, err := uuid.Parse(f.After); err != nil {
+			return nil, false, ErrNotFound
+		}
+		after = &f.After
+	}
+	err = pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		// The IDs are UUIDv7, so their order is that of creation.
+		// shortcut: a rare filter reads the whole table. Add an index when the
+		// list gets slow.
+		rows, _ := tx.Query(ctx, `SELECT `+paymentColumns+` FROM payments
+			WHERE ($1 = '' OR status = $1) AND ($2::uuid IS NULL OR id < $2)
+				AND (($3 = '' AND $4 = '') OR EXISTS (SELECT FROM attempts WHERE payment_id = payments.id AND ($3 = '' OR method = $3) AND ($4 = '' OR provider = $4)))
+			ORDER BY id DESC LIMIT $5`, string(f.Status), after, f.Method, f.Provider, limit+1)
+		var err error
+		page, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (*Payment, error) {
+			p := &Payment{}
+			return p, row.Scan(p.columns()...)
+		})
+		if err != nil {
+			return err
+		}
+		if more = len(page) > limit; more {
+			page = page[:limit]
+		}
+		return readAttempts(ctx, tx, page...)
+	})
+	return page, more, err
 }
 
 // GetByToken returns the payment of a payment page.
@@ -223,10 +271,8 @@ func GetByToken(ctx context.Context, db *pgxpool.Pool, token string) (p *Payment
 const forUpdate = " FOR UPDATE"
 
 func read(ctx context.Context, tx pgx.Tx, id, lock string) (*Payment, time.Time, error) {
-	p := &Payment{ID: id}
-	err := tx.QueryRow(ctx, `SELECT merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at, locked_until
-		FROM payments WHERE id = $1`+lock, id).
-		Scan(&p.MerchantID, &p.OrderReference, &p.AmountIDR, &p.Status, &p.CheckoutToken, &p.CreatedAt, &p.ExpiresAt, &p.LockedUntil)
+	p := &Payment{}
+	err := tx.QueryRow(ctx, `SELECT `+paymentColumns+` FROM payments WHERE id = $1`+lock, id).Scan(p.columns()...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, time.Time{}, ErrNotFound
 	}
@@ -234,31 +280,48 @@ func read(ctx context.Context, tx pgx.Tx, id, lock string) (*Payment, time.Time,
 		return nil, time.Time{}, err
 	}
 	// These come after the lock, or they could be from before the wait.
-	rows, err := tx.Query(ctx, `SELECT id, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, instruction, created_at, expires_at, unknown_at, next_lookup_at
-		FROM attempts WHERE payment_id = $1 ORDER BY number`, id)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		a := &Attempt{}
-		var instruction []byte
-		if err := rows.Scan(&a.ID, &a.Method, &a.Provider, &a.ReferenceID, &a.ProviderKey, &a.Status, &a.Reason, &a.TransactionID, &instruction, &a.CreatedAt, &a.ExpiresAt, &a.UnknownAt, &a.NextLookup); err != nil {
-			return nil, time.Time{}, err
-		}
-		if instruction != nil {
-			a.Instruction = &commonv1.Instruction{}
-			if err := protojson.Unmarshal(instruction, a.Instruction); err != nil {
-				return nil, time.Time{}, err
-			}
-		}
-		p.Attempts = append(p.Attempts, a)
-	}
-	if err := rows.Err(); err != nil {
+	if err := readAttempts(ctx, tx, p); err != nil {
 		return nil, time.Time{}, err
 	}
 	now, err := clock(ctx, tx)
 	return p, now, err
+}
+
+const paymentColumns = "id, merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at, locked_until"
+
+// columns has a place for each of paymentColumns.
+func (p *Payment) columns() []any {
+	return []any{&p.ID, &p.MerchantID, &p.OrderReference, &p.AmountIDR, &p.Status, &p.CheckoutToken, &p.CreatedAt, &p.ExpiresAt, &p.LockedUntil}
+}
+
+// readAttempts fills in the attempts of the payments.
+func readAttempts(ctx context.Context, tx pgx.Tx, payments ...*Payment) error {
+	byID := map[string]*Payment{}
+	for _, p := range payments {
+		byID[p.ID] = p
+	}
+	rows, err := tx.Query(ctx, `SELECT payment_id, id, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, instruction, created_at, expires_at, unknown_at, next_lookup_at
+		FROM attempts WHERE payment_id = ANY($1) ORDER BY number`, slices.Collect(maps.Keys(byID)))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		a := &Attempt{}
+		var paymentID string
+		var instruction []byte
+		if err := rows.Scan(&paymentID, &a.ID, &a.Method, &a.Provider, &a.ReferenceID, &a.ProviderKey, &a.Status, &a.Reason, &a.TransactionID, &instruction, &a.CreatedAt, &a.ExpiresAt, &a.UnknownAt, &a.NextLookup); err != nil {
+			return err
+		}
+		if instruction != nil {
+			a.Instruction = &commonv1.Instruction{}
+			if err := protojson.Unmarshal(instruction, a.Instruction); err != nil {
+				return err
+			}
+		}
+		byID[paymentID].Attempts = append(byID[paymentID].Attempts, a)
+	}
+	return rows.Err()
 }
 
 // clock is the time in Postgres, because the clocks of servers can differ.
