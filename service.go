@@ -130,6 +130,39 @@ func (s *service) GetCheckout(ctx context.Context, r *paymentv1.GetCheckoutReque
 	return &paymentv1.GetCheckoutResponse{Payment: p.Proto()}, nil
 }
 
+func (s *service) AdminGetPayment(ctx context.Context, r *paymentv1.AdminGetPaymentRequest) (*paymentv1.AdminGetPaymentResponse, error) {
+	p, err := payment.GetAny(ctx, s.db, r.GetPaymentId())
+	if err != nil {
+		return nil, s.explain(ctx, "", "", err)
+	}
+	return &paymentv1.AdminGetPaymentResponse{Payment: p.Proto()}, nil
+}
+
+func (s *service) AdminListPayments(ctx context.Context, r *paymentv1.AdminListPaymentsRequest) (*paymentv1.AdminListPaymentsResponse, error) {
+	f := payment.Filter{After: r.GetAfterId()}
+	if v := r.GetStatus(); v != 0 {
+		f.Status = payment.Status(strings.TrimPrefix(v.String(), "PAYMENT_STATUS_"))
+	}
+	if v := r.GetMethod(); v != 0 {
+		f.Method = strings.TrimPrefix(v.String(), "METHOD_")
+	}
+	if v := r.GetProvider(); v != 0 {
+		f.Provider = strings.TrimPrefix(v.String(), "PROVIDER_")
+	}
+	page, more, err := payment.List(ctx, s.db, f, pageSize)
+	if err != nil {
+		return nil, s.explain(ctx, "", "", err)
+	}
+	res := &paymentv1.AdminListPaymentsResponse{More: more}
+	for _, p := range page {
+		res.Payments = append(res.Payments, p.Proto())
+	}
+	return res, nil
+}
+
+// pageSize is part of the description in payment.proto.
+const pageSize = 50
+
 // explain turns an error into the gRPC status that gateway-service expects.
 func (s *service) explain(ctx context.Context, merchantID, orderReference string, err error) error {
 	switch {
