@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
@@ -101,7 +102,13 @@ func (s *service) expireAbandoned(ctx context.Context) error {
 }
 
 func (s *service) lookup(ctx context.Context, l *payment.Lookup) error {
-	ctx, span := otel.Tracer("payment-service").Start(ctx, "lookup")
+	var span trace.Span
+	if l.Waiting {
+		ctx, span = inPaymentTrace(ctx, "lookup", l.Traceparent)
+	} else {
+		// A day of routine lookups would bury the trace of the payment.
+		ctx, span = otel.Tracer("payment-service").Start(ctx, "lookup")
+	}
 	defer span.End()
 	ctx = telemetry.With(ctx, "payment_id", l.PaymentID)
 	if err := s.lookupOne(telemetry.With(ctx, "attempt_id", l.AttemptID), l); err != nil {
@@ -129,6 +136,11 @@ func (s *service) lookupOne(ctx context.Context, l *payment.Lookup) error {
 			answers = []payment.Answer{{Status: payment.NotCreated, Reason: payment.NotFound}}
 		default:
 			answers = found
+			if !l.Waiting && found[0].Status != l.Status {
+				var span trace.Span
+				ctx, span = inPaymentTrace(ctx, "lookup found a change", l.Traceparent)
+				defer span.End()
+			}
 		}
 	}
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
