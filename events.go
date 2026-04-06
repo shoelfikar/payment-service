@@ -31,9 +31,9 @@ func (s *service) providerEvent(ctx context.Context, e events.Event) (func(pgx.T
 	}
 	ctx = telemetry.With(ctx, "reference_id", in.GetReferenceId())
 	provider := strings.TrimPrefix(in.GetProvider().String(), "PROVIDER_")
-	var paymentID, attemptID, method string
-	err := s.db.QueryRow(ctx, `SELECT payment_id, id, method FROM attempts WHERE reference_id = $1 AND provider = $2`, in.GetReferenceId(), provider).
-		Scan(&paymentID, &attemptID, &method)
+	var paymentID, attemptID, method, traceparent string
+	err := s.db.QueryRow(ctx, `SELECT payment_id, a.id, method, traceparent FROM attempts a JOIN payments p ON p.id = payment_id WHERE reference_id = $1 AND provider = $2`, in.GetReferenceId(), provider).
+		Scan(&paymentID, &attemptID, &method, &traceparent)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%s has no attempt with reference %q", provider, in.GetReferenceId())
 	}
@@ -41,6 +41,9 @@ func (s *service) providerEvent(ctx context.Context, e events.Event) (func(pgx.T
 		return nil, err
 	}
 	ctx = telemetry.With(telemetry.With(ctx, "payment_id", paymentID), "attempt_id", attemptID)
+	// Providers do not send our trace back.
+	ctx, span := inPaymentTrace(ctx, "check webhook", traceparent)
+	defer span.End()
 	answers, err := s.find(ctx, provider, method, in.GetReferenceId())
 	if err != nil {
 		return nil, err

@@ -22,6 +22,8 @@ Percobaan yang belum dibayar atau hasilnya belum diketahui diperiksa ke provider
 
 `OTEL_EXPORTER_OTLP_ENDPOINT` adalah alamat penerima trace, misalnya `http://jaeger:4317`. Jika kosong, trace tidak dikirim, tetapi log tetap memuat `trace_id`.
 
+Satu pembayaran punya satu trace. Trace dari permintaan pembuatannya disimpan di `payments.traceparent`, lalu dilanjutkan oleh pencarian, webhook, dan notifikasi. Pencarian rutin tiap menit punya trace sendiri, supaya trace pembayaran tidak berisi ribuan span. Keduanya bisa dicari dengan tag `payment_id`.
+
 Uji penyimpanan memakai Postgres di container, dan dilewati jika Docker tidak ada.
 
 ```bash

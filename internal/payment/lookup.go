@@ -13,6 +13,11 @@ import (
 type Lookup struct {
 	PaymentID, AttemptID, ReferenceID, Provider, Method string
 	Status                                              AttemptStatus
+	// Traceparent is the trace that made the payment.
+	Traceparent string
+	// Waiting is true while the customer may still wait for a code. After that,
+	// lookups only repeat every minute for a day.
+	Waiting bool
 }
 
 // ClaimLookup returns the attempt that waits longest, or nil if none is due.
@@ -23,8 +28,9 @@ func ClaimLookup(ctx context.Context, db *pgxpool.Pool) (*Lookup, error) {
 	l := &Lookup{}
 	err := db.QueryRow(ctx, `UPDATE attempts SET next_lookup_at = clock_timestamp() + interval '1 minute'
 		WHERE id = (SELECT id FROM attempts WHERE next_lookup_at <= clock_timestamp() ORDER BY status = 'PENDING', next_lookup_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-		RETURNING payment_id, id, reference_id, provider, method, status`).
-		Scan(&l.PaymentID, &l.AttemptID, &l.ReferenceID, &l.Provider, &l.Method, &l.Status)
+		RETURNING payment_id, id, reference_id, provider, method, status, (SELECT traceparent FROM payments WHERE id = payment_id),
+			status <> 'PENDING' AND created_at > clock_timestamp() - interval '10 minutes'`).
+		Scan(&l.PaymentID, &l.AttemptID, &l.ReferenceID, &l.Provider, &l.Method, &l.Status, &l.Traceparent, &l.Waiting)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

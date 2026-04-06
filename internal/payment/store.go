@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/propagation"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -53,9 +54,11 @@ func (r Rules) Create(ctx context.Context, tx pgx.Tx, n New) (*Payment, error) {
 		ID: n.ID, MerchantID: n.MerchantID, OrderReference: n.OrderReference, AmountIDR: n.AmountIDR,
 		Status: StatusOpen, CheckoutToken: rand.Text(), CreatedAt: now, ExpiresAt: now.Add(r.PaymentTTL),
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO payments (id, merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (merchant_id, order_reference) DO NOTHING`,
-		p.ID, p.MerchantID, p.OrderReference, p.AmountIDR, p.Status, p.CheckoutToken, p.CreatedAt, p.ExpiresAt)
+	header := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, header)
+	tag, err := tx.Exec(ctx, `INSERT INTO payments (id, merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at, traceparent)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (merchant_id, order_reference) DO NOTHING`,
+		p.ID, p.MerchantID, p.OrderReference, p.AmountIDR, p.Status, p.CheckoutToken, p.CreatedAt, p.ExpiresAt, header["traceparent"])
 	if err != nil {
 		return nil, err
 	}
