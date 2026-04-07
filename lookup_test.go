@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
+	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
 	"github.com/shoelfikar/payment-shared/kit/events"
 
@@ -119,6 +120,34 @@ func (k lookupTest) finds(s txStatus) findFunc {
 		tx := transaction("pr-"+rand.Text(), s, 10_000)
 		tx.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: "found"}}
 		return []*providerv1.Transaction{tx}, nil
+	}
+}
+
+// The answer with the number is lost, so only the lookup can bring it.
+func TestLostVirtualAccount(t *testing.T) {
+	k := lookupTest{testDB(t)}
+	s, p := k.setup(t, outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS))
+	p.method = commonv1.Method_METHOD_VA
+	want := &commonv1.Instruction{Kind: &commonv1.Instruction_VirtualAccount{VirtualAccount: &commonv1.VirtualAccount{Bank: "BCA", Number: "0381659999781254"}}}
+	p.find = func() ([]*providerv1.Transaction, error) {
+		tx := transaction("pr-va", providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING, 10_000)
+		tx.Instruction = want
+		return []*providerv1.Transaction{tx}, nil
+	}
+	r := request("lost-va")
+	r.Method = commonv1.Method_METHOD_VA
+	res, err := s.CreatePayment(t.Context(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.advance(t, res.GetPayment().GetId(), time.Second)
+	k.due(t, s)
+	page, err := s.GetCheckout(t.Context(), &paymentv1.GetCheckoutRequest{CheckoutToken: res.GetPayment().GetCheckoutToken()})
+	if err != nil || len(page.GetPayment().GetAttempts()) != 1 {
+		t.Fatalf("got %v, %v", page, err)
+	}
+	if a := page.GetPayment().GetAttempts()[0]; a.GetMethod() != commonv1.Method_METHOD_VA || !proto.Equal(a.GetInstruction(), want) || p.creates.Load() != 1 {
+		t.Errorf("got %v after %d creates", a, p.creates.Load())
 	}
 }
 

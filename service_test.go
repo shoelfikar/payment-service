@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -91,6 +92,7 @@ func unreachable(t *testing.T) *pgxpool.Pool {
 // and the server of provider-service.
 type provider struct {
 	providerv1.UnimplementedProviderServiceServer
+	method  commonv1.Method // the only one it accepts, QRIS by default
 	create  func(context.Context) (*providerv1.CreateTransactionResponse, error)
 	creates atomic.Int32
 	find    func() ([]*providerv1.Transaction, error)
@@ -107,14 +109,17 @@ func (p *provider) SelectProvider(_ context.Context, r *providerv1.SelectProvide
 
 func (p *provider) CreateTransaction(ctx context.Context, r *providerv1.CreateTransactionRequest) (*providerv1.CreateTransactionResponse, error) {
 	p.creates.Add(1)
-	if r.GetReferenceId() == "" || r.GetProviderKey() == "" || r.GetAmountIdr() != 10_000 || r.GetMethod() != commonv1.Method_METHOD_QRIS || time.Until(r.GetExpiresAt().AsTime()) < 23*time.Hour {
+	if r.GetReferenceId() == "" || r.GetProviderKey() == "" || r.GetAmountIdr() != 10_000 || r.GetMethod() != cmp.Or(p.method, commonv1.Method_METHOD_QRIS) || time.Until(r.GetExpiresAt().AsTime()) < 23*time.Hour {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
 	}
 	return p.create(ctx)
 }
 
-func (p *provider) FindTransactions(context.Context, *providerv1.FindTransactionsRequest) (*providerv1.FindTransactionsResponse, error) {
+func (p *provider) FindTransactions(_ context.Context, r *providerv1.FindTransactionsRequest) (*providerv1.FindTransactionsResponse, error) {
 	p.finds.Add(1)
+	if r.GetMethod() != cmp.Or(p.method, commonv1.Method_METHOD_QRIS) {
+		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
+	}
 	found, err := p.find()
 	return &providerv1.FindTransactionsResponse{Transactions: found}, err
 }
