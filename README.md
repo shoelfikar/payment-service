@@ -4,15 +4,27 @@ Menyimpan pembayaran, percobaan, refund, dan daftar tinjauan, serta menjalankan 
 
 Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang sebagai submodule di [payment-platform](https://github.com/shoelfikar/payment-platform), yang memuat cara menjalankan seluruh sistem.
 
-> Service ini baru berisi kerangka. Yang sudah ada adalah `GET /healthz` di port 8080 dan server gRPC di port 9090. Method gRPC-nya masih menjawab `Unimplemented`.
+> Service ini sedang dibangun. `CreatePayment`, `GetPayment`, dan `GetCheckout` untuk halaman bayar sudah melayani QRIS. `AdminListPayments` dan `AdminGetPayment` melayani dashboard. Webhook sudah bisa melunasi pembayaran. Hasil create yang tidak diketahui dicari ke provider. Pembayaran yang ditinggalkan ditutup. Refund belum ada.
 
 Server gRPC memakai mTLS dan hanya menerima `gateway-service`. `TLS_DIR` harus menunjuk ke folder berisi `tls.crt`, `tls.key`, dan `ca.crt`.
 
-Nanti terhubung ke: gRPC ke `provider-service`, dan Kafka.
+Service ini memanggil `provider-service` lewat gRPC. Service ini membaca topik Kafka `provider.events.v1` dan mengirim `payment.events.v1`. Alamat Kafka ada di `KAFKA_BROKERS`.
+
+Event webhook hanya menunjuk percobaan yang perlu diperiksa. Status dan jumlahnya diambil dari API provider sebelum pembayaran dinyatakan lunas.
 
 `DATABASE_URL` harus menunjuk ke database `payment_payment` dengan user bernama sama. Saat mulai, service menjalankan berkas baru di `migrations/`. Database dan user-nya dibuat oleh `make databases` di payment-platform.
 
+Jika respons create hilang, percobaan dicari lewat `reference_id` pada detik ke-1, 2, 4, 8, dan 10. Kode yang ditemukan dipakai tanpa create kedua. Jika tidak ditemukan atau pencariannya error, service membuat percobaan baru, dan percobaan lama tetap dicari karena masih bisa dibayar.
+
+Percobaan yang belum dibayar atau hasilnya belum diketahui diperiksa ke provider setiap menit sampai kedaluwarsa, setiap jam sampai 24 jam sesudahnya, lalu setiap hari. Karena itu webhook yang hilang tidak menghilangkan pembayaran. Pembayaran menjadi `EXPIRED` setelah waktunya habis dan tidak ada lagi percobaan yang ditunggu. Uang yang datang sesudahnya tetap melunasinya.
+
+`PAYMENT_TTL`, `OVO_LOCK`, `MAX_ATTEMPTS`, dan `REPLACE_AFTER` mengatur batas pembayaran. Nilai awalnya 24 jam, 17 menit, 5 percobaan, dan 10 detik. `REPLACE_AFTER` adalah lama hasil boleh tidak diketahui sebelum percobaan baru dibuat.
+
 `OTEL_EXPORTER_OTLP_ENDPOINT` adalah alamat penerima trace, misalnya `http://jaeger:4317`. Jika kosong, trace tidak dikirim, tetapi log tetap memuat `trace_id`.
+
+Satu pembayaran punya satu trace. Trace dari permintaan pembuatannya disimpan di `payments.traceparent`, lalu dilanjutkan oleh pencarian, webhook, dan notifikasi. Pencarian rutin tiap menit punya trace sendiri, supaya trace pembayaran tidak berisi ribuan span. Keduanya bisa dicari dengan tag `payment_id`.
+
+Uji penyimpanan memakai Postgres di container, dan dilewati jika Docker tidak ada.
 
 ```bash
 make test
