@@ -61,7 +61,7 @@ func child() error {
 	}
 	rules := payment.DefaultRules
 	rules.SendTimeout = 3 * time.Second
-	srv, err := newServer(&service{db: pool, rules: rules, provider: providerv1.NewProviderServiceClient(conn)})
+	srv, err := newServer(&service{db: pool, rules: rules, provider: providerv1.NewProviderServiceClient(conn), checkoutURL: checkoutURL})
 	if err != nil {
 		return err
 	}
@@ -88,6 +88,8 @@ func unreachable(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
+const checkoutURL = "https://pay.example.com/pay/"
+
 // provider answers as create says and counts the calls. It is both the client
 // and the server of provider-service.
 type provider struct {
@@ -95,6 +97,7 @@ type provider struct {
 	method  commonv1.Method // the only one it accepts, QRIS by default
 	create  func(context.Context) (*providerv1.CreateTransactionResponse, error)
 	creates atomic.Int32
+	returns atomic.Value // the return address of the last create
 	find    func() ([]*providerv1.Transaction, error)
 	finds   atomic.Int32
 	gone    atomic.Bool // SelectProvider finds nothing
@@ -109,6 +112,7 @@ func (p *provider) SelectProvider(_ context.Context, r *providerv1.SelectProvide
 
 func (p *provider) CreateTransaction(ctx context.Context, r *providerv1.CreateTransactionRequest) (*providerv1.CreateTransactionResponse, error) {
 	p.creates.Add(1)
+	p.returns.Store(r.GetReturnUrl())
 	if r.GetReferenceId() == "" || r.GetProviderKey() == "" || r.GetAmountIdr() != 10_000 || r.GetMethod() != cmp.Or(p.method, commonv1.Method_METHOD_QRIS) || time.Until(r.GetExpiresAt().AsTime()) < 23*time.Hour {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
 	}
@@ -218,7 +222,7 @@ func TestService(t *testing.T) {
 	pool := testDB(t)
 	start := func(create func(context.Context) (*providerv1.CreateTransactionResponse, error)) (*service, *provider) {
 		p := &provider{create: create}
-		return &service{db: pool, rules: payment.DefaultRules, provider: client{p}}, p
+		return &service{db: pool, rules: payment.DefaultRules, provider: client{p}, checkoutURL: checkoutURL}, p
 	}
 	must := func(t *testing.T, s *service, r *paymentv1.CreatePaymentRequest) *paymentv1.CreatePaymentResponse {
 		t.Helper()

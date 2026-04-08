@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
@@ -42,7 +43,7 @@ func (k lookupTest) setup(t *testing.T, creates ...createFunc) (*service, *provi
 	p.create = func(ctx context.Context) (*providerv1.CreateTransactionResponse, error) {
 		return creates[min(int(p.creates.Load()), len(creates))-1](ctx)
 	}
-	return &service{db: k.pool, rules: payment.DefaultRules, provider: client{p}}, p
+	return &service{db: k.pool, rules: payment.DefaultRules, provider: client{p}, checkoutURL: checkoutURL}, p
 }
 
 func (k lookupTest) order(t *testing.T, s *service, name string) string {
@@ -147,6 +148,51 @@ func TestLostVirtualAccount(t *testing.T) {
 		t.Fatalf("got %v, %v", page, err)
 	}
 	if a := page.GetPayment().GetAttempts()[0]; a.GetMethod() != commonv1.Method_METHOD_VA || !proto.Equal(a.GetInstruction(), want) || p.creates.Load() != 1 {
+		t.Errorf("got %v after %d creates", a, p.creates.Load())
+	}
+}
+
+func TestLostWallet(t *testing.T) {
+	const pending, expired = providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING, providerv1.TransactionStatus_TRANSACTION_STATUS_EXPIRED
+	k := lookupTest{testDB(t)}
+	s, p := k.setup(t, outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS))
+	p.method = commonv1.Method_METHOD_SHOPEEPAY
+	want := &commonv1.Instruction{Kind: &commonv1.Instruction_RedirectUrl{RedirectUrl: "https://wallet"}}
+	ends, now := time.Now().Add(30*time.Minute).Truncate(time.Microsecond), pending
+	p.find = func() ([]*providerv1.Transaction, error) {
+		tx := transaction("pr-wallet", now, 10_000)
+		tx.Instruction, tx.ExpiresAt = want, timestamppb.New(ends)
+		return []*providerv1.Transaction{tx}, nil
+	}
+	r := request("lost-wallet")
+	r.Method = p.method
+	res, err := s.CreatePayment(t.Context(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	made := res.GetPayment()
+	if got := p.returns.Load(); got != checkoutURL+made.GetCheckoutToken()+"/kembali" {
+		t.Errorf("the wallet returns to %v", got)
+	}
+	last := func() *paymentv1.Attempt {
+		t.Helper()
+		page, err := s.GetCheckout(t.Context(), &paymentv1.GetCheckoutRequest{CheckoutToken: made.GetCheckoutToken()})
+		if err != nil || len(page.GetPayment().GetAttempts()) != 1 || page.GetPayment().GetStatus() != paymentv1.PaymentStatus_PAYMENT_STATUS_OPEN {
+			t.Fatalf("got %v, %v", page, err)
+		}
+		return page.GetPayment().GetAttempts()[0]
+	}
+	k.advance(t, made.GetId(), time.Second)
+	k.due(t, s)
+	a := last()
+	if !proto.Equal(a.GetInstruction(), want) || !a.GetExpiresAt().AsTime().Equal(ends) || p.creates.Load() != 1 {
+		t.Errorf("got %v after %d creates", a, p.creates.Load())
+	}
+	// Nobody used the link. The payment stays open, and nothing replaces it.
+	now = expired
+	k.advance(t, made.GetId(), time.Hour)
+	k.due(t, s)
+	if a := last(); a.GetStatus() != paymentv1.AttemptStatus_ATTEMPT_STATUS_EXPIRED || p.creates.Load() != 1 {
 		t.Errorf("got %v after %d creates", a, p.creates.Load())
 	}
 }

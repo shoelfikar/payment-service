@@ -38,6 +38,8 @@ type service struct {
 	db       *pgxpool.Pool
 	rules    payment.Rules
 	provider providerv1.ProviderServiceClient
+	// checkoutURL is the address of the payment page without its token.
+	checkoutURL string
 }
 
 func (s *service) CreatePayment(ctx context.Context, r *paymentv1.CreatePaymentRequest) (*paymentv1.CreatePaymentResponse, error) {
@@ -96,6 +98,8 @@ func (s *service) send(ctx context.Context, p *payment.Payment, a *payment.Attem
 		Provider:    commonv1.Provider(commonv1.Provider_value["PROVIDER_"+a.Provider]),
 		Method:      commonv1.Method(commonv1.Method_value["METHOD_"+a.Method]),
 		ReferenceId: a.ReferenceID, ProviderKey: a.ProviderKey, AmountIdr: p.AmountIDR, ExpiresAt: timestamppb.New(a.ExpiresAt),
+		// Coming back proves nothing, so the page waits for the provider.
+		ReturnUrl: s.checkoutURL + p.CheckoutToken + "/kembali",
 	})
 	if err != nil {
 		slog.WarnContext(ctx, "provider-service gave no answer", "err", err)
