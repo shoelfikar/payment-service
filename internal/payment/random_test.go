@@ -292,6 +292,16 @@ func TestRecord(t *testing.T) {
 			t.Errorf("transaction %q", id)
 		}
 	})
+	t.Run("an attempt ends with its link, but never later than planned", func(t *testing.T) {
+		m := setup("SHOPEEPAY")
+		a := m.p.Attempts[0]
+		planned := a.ExpiresAt
+		for _, tt := range []struct{ told, want time.Time }{{time.Time{}, planned}, {planned.Add(time.Hour), planned}, {planned.Add(-time.Minute), planned.Add(-time.Minute)}, {planned, planned.Add(-time.Minute)}} {
+			if m.record(0, Answer{Status: Pending, ExpiresAt: tt.told}); !a.ExpiresAt.Equal(tt.want) {
+				t.Errorf("told %v: got %v, want %v", tt.told, a.ExpiresAt, tt.want)
+			}
+		}
+	})
 	t.Run("a late create answer keeps the payment data", func(t *testing.T) {
 		m := setup("QRIS")
 		qr := &instructionQR

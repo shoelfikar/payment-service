@@ -57,12 +57,16 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	checkout := os.Getenv("CHECKOUT_URL")
+	if checkout == "" {
+		log.Fatal("CHECKOUT_URL is empty")
+	}
 	conn, err := rpc.Dial("provider-service:9090")
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer conn.Close()
-	s := &service{db: pool, rules: rules, provider: providerv1.NewProviderServiceClient(conn)}
+	s := &service{db: pool, rules: rules, provider: providerv1.NewProviderServiceClient(conn), checkoutURL: checkout}
 	srv, err := newServer(s)
 	if err != nil {
 		log.Fatal(err)

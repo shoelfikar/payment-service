@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"google.golang.org/protobuf/proto"
@@ -91,8 +92,12 @@ func toAnswers(found []*providerv1.Transaction) []payment.Answer {
 
 // toAnswer is false for a status that we do not know. It changes nothing.
 func toAnswer(t *providerv1.Transaction) (payment.Answer, bool) {
+	var ends time.Time
+	if t.GetExpiresAt() != nil {
+		ends = t.GetExpiresAt().AsTime()
+	}
 	return payment.Answer{
 		Status:        payment.AttemptStatus(strings.TrimPrefix(t.GetStatus().String(), "TRANSACTION_STATUS_")),
-		TransactionID: t.GetProviderTransactionId(), AmountIDR: t.GetAmountIdr(), Instruction: t.GetInstruction(),
+		TransactionID: t.GetProviderTransactionId(), AmountIDR: t.GetAmountIdr(), Instruction: t.GetInstruction(), ExpiresAt: ends,
 	}, t.GetStatus() != providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED
 }
