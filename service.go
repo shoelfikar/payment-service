@@ -75,7 +75,7 @@ func (s *service) CreatePayment(ctx context.Context, r *paymentv1.CreatePaymentR
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerTimeout+storeTimeout)
 		defer cancel()
 		ctx = telemetry.With(telemetry.With(ctx, "payment_id", p.ID), "attempt_id", a.ID)
-		result := s.send(ctx, p, a)
+		result := s.send(ctx, p, a, r.GetCustomerPhone())
 		if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
 			answer, err = s.rules.Finish(ctx, tx, key, a.ReferenceID, result)
 			return err
@@ -90,14 +90,16 @@ func (s *service) CreatePayment(ctx context.Context, r *paymentv1.CreatePaymentR
 	}
 }
 
-// send calls the provider once. Only a clear answer ends the attempt.
-func (s *service) send(ctx context.Context, p *payment.Payment, a *payment.Attempt) payment.Answer {
+// send calls the provider once. Only a clear answer ends the attempt. The phone
+// is for OVO, and we never store it.
+func (s *service) send(ctx context.Context, p *payment.Payment, a *payment.Attempt, phone string) payment.Answer {
 	ctx, cancel := context.WithTimeout(ctx, providerTimeout)
 	defer cancel()
 	res, err := s.provider.CreateTransaction(ctx, &providerv1.CreateTransactionRequest{
 		Provider:    commonv1.Provider(commonv1.Provider_value["PROVIDER_"+a.Provider]),
 		Method:      commonv1.Method(commonv1.Method_value["METHOD_"+a.Method]),
 		ReferenceId: a.ReferenceID, ProviderKey: a.ProviderKey, AmountIdr: p.AmountIDR, ExpiresAt: timestamppb.New(a.ExpiresAt),
+		CustomerPhone: phone,
 		// Coming back proves nothing, so the page waits for the provider.
 		ReturnUrl: s.checkoutURL + p.CheckoutToken + "/kembali",
 	})

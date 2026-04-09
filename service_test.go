@@ -98,6 +98,7 @@ type provider struct {
 	create  func(context.Context) (*providerv1.CreateTransactionResponse, error)
 	creates atomic.Int32
 	returns atomic.Value // the return address of the last create
+	phone   atomic.Value // the phone of the last create
 	find    func() ([]*providerv1.Transaction, error)
 	finds   atomic.Int32
 	gone    atomic.Bool // SelectProvider finds nothing
@@ -113,6 +114,7 @@ func (p *provider) SelectProvider(_ context.Context, r *providerv1.SelectProvide
 func (p *provider) CreateTransaction(ctx context.Context, r *providerv1.CreateTransactionRequest) (*providerv1.CreateTransactionResponse, error) {
 	p.creates.Add(1)
 	p.returns.Store(r.GetReturnUrl())
+	p.phone.Store(r.GetCustomerPhone())
 	if r.GetReferenceId() == "" || r.GetProviderKey() == "" || r.GetAmountIdr() != 10_000 || r.GetMethod() != cmp.Or(p.method, commonv1.Method_METHOD_QRIS) || time.Until(r.GetExpiresAt().AsTime()) < 23*time.Hour {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
 	}
