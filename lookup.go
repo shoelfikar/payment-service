@@ -202,7 +202,7 @@ func (s *service) replace(ctx context.Context, paymentID string) error {
 		defer cancel()
 		ctx = telemetry.With(ctx, "attempt_id", a.ID)
 		slog.InfoContext(ctx, "this attempt replaces a lost one")
-		result := s.send(ctx, p, a)
+		result := s.send(ctx, p, a, "") // OVO, which needs a phone, is never replaced
 		return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 			_, err := s.rules.Record(ctx, tx, a.ReferenceID, result)
 			return err

@@ -130,8 +130,8 @@ func (r Rules) Record(ctx context.Context, tx pgx.Tx, referenceID string, ans An
 				return nil, err
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE attempts SET status = $2, not_created_reason = $3, provider_transaction_id = $4, instruction = $5, unknown_at = $6, next_lookup_at = $7 WHERE id = $1`,
-			a.ID, a.Status, a.Reason, a.TransactionID, instruction, a.UnknownAt, a.NextLookup); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE attempts SET status = $2, not_created_reason = $3, provider_transaction_id = $4, instruction = $5, unknown_at = $6, next_lookup_at = $7, expires_at = $8 WHERE id = $1`,
+			a.ID, a.Status, a.Reason, a.TransactionID, instruction, a.UnknownAt, a.NextLookup, a.ExpiresAt); err != nil {
 			return nil, err
 		}
 		if err := savePayment(ctx, tx, p); err != nil {

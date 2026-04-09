@@ -83,6 +83,7 @@ type Answer struct {
 	TransactionID string
 	AmountIDR     int64 // for Paid
 	Instruction   *commonv1.Instruction
+	ExpiresAt     time.Time // zero if the provider does not tell
 }
 
 // Review is money that did not settle the payment.
@@ -166,6 +167,10 @@ func (r Rules) record(p *Payment, a *Attempt, ans Answer, now time.Time) result 
 	// A late answer can still bring what an earlier one left out.
 	a.TransactionID = cmp.Or(a.TransactionID, ans.TransactionID)
 	a.Instruction = cmp.Or(a.Instruction, ans.Instruction)
+	// A wallet link ends earlier than we asked for.
+	if !ans.ExpiresAt.IsZero() && ans.ExpiresAt.Before(a.ExpiresAt) {
+		a.ExpiresAt = ans.ExpiresAt
+	}
 	if ans.Status == a.Status {
 		return result{}
 	}
