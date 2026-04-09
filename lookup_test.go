@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -58,7 +59,7 @@ func (k lookupTest) order(t *testing.T, s *service, name string) string {
 func (k lookupTest) advance(t *testing.T, id string, d time.Duration) {
 	t.Helper()
 	for _, q := range []string{
-		`UPDATE payments SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval WHERE id = $1`,
+		`UPDATE payments SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval, locked_until = locked_until - $2::interval WHERE id = $1`,
 		`UPDATE attempts SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval, unknown_at = unknown_at - $2::interval, next_lookup_at = next_lookup_at - $2::interval WHERE payment_id = $1`,
 	} {
 		if _, err := k.pool.Exec(t.Context(), q, id, d); err != nil {
@@ -194,6 +195,92 @@ func TestLostWallet(t *testing.T) {
 	k.due(t, s)
 	if a := last(); a.GetStatus() != paymentv1.AttemptStatus_ATTEMPT_STATUS_EXPIRED || p.creates.Load() != 1 {
 		t.Errorf("got %v after %d creates", a, p.creates.Load())
+	}
+}
+
+func TestOVOLock(t *testing.T) {
+	const phone = "+6281234567890"
+	k := lookupTest{testDB(t)}
+	confirmed := func(context.Context) (*providerv1.CreateTransactionResponse, error) {
+		return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: transaction("pr-ovo", isPending, 10_000)}, nil
+	}
+	ambiguous := outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS)
+	is := func(s txStatus) findFunc {
+		return func() ([]*providerv1.Transaction, error) {
+			return []*providerv1.Transaction{transaction("pr-ovo", s, 10_000)}, nil
+		}
+	}
+	// locked tries every method, and keeps none of the attempts.
+	locked := func(t *testing.T, s *service, id string, want error) {
+		t.Helper()
+		for _, method := range []string{"QRIS", "VA", "OVO", "DANA", "SHOPEEPAY"} {
+			tx, err := k.pool.Begin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = s.rules.AddAttempt(t.Context(), tx, id, payment.NewAttempt{Method: method, Provider: "XENDIT", TTL: time.Hour})
+			if !errors.Is(err, want) {
+				t.Errorf("%s: got %v, want %v", method, err, want)
+			}
+			if err := tx.Rollback(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for name, tt := range map[string]struct {
+		create createFunc
+		find   findFunc
+		status string // of the attempt after the lookup
+		want   error  // for a new attempt after the lookup
+	}{
+		"waits for the customer":     {confirmed, is(isPending), "PENDING", payment.ErrLocked},
+		"the customer refuses":       {confirmed, is(isFailed), "FAILED", nil},
+		"the customer does nothing":  {confirmed, is(isExpired), "EXPIRED", nil},
+		"lost":                       {ambiguous, is(isPending), "PENDING", payment.ErrLocked},
+		"lost and refused":           {ambiguous, is(isFailed), "FAILED", nil},
+		"lost and expired":           {ambiguous, is(isExpired), "EXPIRED", nil},
+		"E32 lost and nothing found": {ambiguous, k.nothing, "UNKNOWN", payment.ErrLocked},
+		"E33 the lookup fails":       {ambiguous, k.fails, "UNKNOWN", payment.ErrLocked},
+		"E38 unknown status":         {ambiguous, is(isUnknown), "UNKNOWN", payment.ErrLocked},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, p := k.setup(t, tt.create)
+			p.method, p.find = commonv1.Method_METHOD_OVO, tt.find
+			r := request("ovo-" + name)
+			r.Method, r.CustomerPhone = p.method, phone
+			res, err := s.CreatePayment(t.Context(), r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			made := res.GetPayment()
+			if lock := made.GetLockedUntil().AsTime().Sub(made.GetCreatedAt().AsTime()); lock != 17*time.Minute || p.phone.Load() != phone {
+				t.Errorf("locked for %v, sent phone %v", lock, p.phone.Load())
+			}
+			locked(t, s, made.GetId(), payment.ErrLocked)
+			k.advance(t, made.GetId(), 16*time.Minute)
+			k.due(t, s)
+			k.check(t, made.GetId(), "OPEN", tt.status)
+			locked(t, s, made.GetId(), tt.want)
+			k.advance(t, made.GetId(), time.Minute)
+			locked(t, s, made.GetId(), nil)
+			// The end of the lock does not end the attempt.
+			p.find = is(isPaid)
+			k.advance(t, made.GetId(), time.Hour)
+			k.due(t, s)
+			if tt.want != nil {
+				k.check(t, made.GetId(), "PAID", "PAID")
+			}
+			if n := p.creates.Load(); n != 1 {
+				t.Errorf("%d creates", n)
+			}
+		})
+	}
+	// We never need the phone again, so it must not be stored.
+	for _, table := range []string{"payments", "attempts", "idempotency_keys", "outbox"} {
+		var kept bool
+		if err := k.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM `+table+` r WHERE r::text LIKE '%81234567890%')`).Scan(&kept); err != nil || kept {
+			t.Errorf("%s has the phone: %v, %v", table, kept, err)
+		}
 	}
 }
 

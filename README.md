@@ -4,7 +4,7 @@ Menyimpan pembayaran, percobaan, refund, dan daftar tinjauan, serta menjalankan 
 
 Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang sebagai submodule di [payment-platform](https://github.com/shoelfikar/payment-platform), yang memuat cara menjalankan seluruh sistem.
 
-> Service ini sedang dibangun. `CreatePayment`, `GetPayment`, dan `GetCheckout` untuk halaman bayar sudah melayani QRIS, virtual account, DANA, dan ShopeePay. `AdminListPayments` dan `AdminGetPayment` melayani dashboard. Webhook sudah bisa melunasi pembayaran. Hasil create yang tidak diketahui dicari ke provider. Pembayaran yang ditinggalkan ditutup. Refund belum ada.
+> Service ini sedang dibangun. `CreatePayment`, `GetPayment`, dan `GetCheckout` untuk halaman bayar sudah melayani QRIS, virtual account, OVO, DANA, dan ShopeePay. `AdminListPayments` dan `AdminGetPayment` melayani dashboard. Webhook sudah bisa melunasi pembayaran. Hasil create yang tidak diketahui dicari ke provider. Pembayaran yang ditinggalkan ditutup. Refund belum ada.
 
 Server gRPC memakai mTLS dan hanya menerima `gateway-service`. `TLS_DIR` harus menunjuk ke folder berisi `tls.crt`, `tls.key`, dan `ca.crt`.
 
@@ -21,6 +21,8 @@ Percobaan yang belum dibayar atau hasilnya belum diketahui diperiksa ke provider
 `PAYMENT_TTL`, `OVO_LOCK`, `MAX_ATTEMPTS`, dan `REPLACE_AFTER` mengatur batas pembayaran. Nilai awalnya 24 jam, 17 menit, 5 percobaan, dan 10 detik. `REPLACE_AFTER` adalah lama hasil boleh tidak diketahui sebelum percobaan baru dibuat.
 
 `CHECKOUT_URL` adalah awal alamat halaman bayar, sama dengan milik `gateway-service`, dan service tidak mulai tanpa nilainya. DANA dan ShopeePay mengirim pelanggan kembali ke `<CHECKOUT_URL><token>/kembali`. Kembalinya pelanggan tidak mengubah status, karena alamat itu bisa dibuka siapa saja yang punya tautannya.
+
+Percobaan OVO mengunci pembayaran selama `OVO_LOCK`, karena permintaannya mungkin sudah muncul di ponsel pelanggan walaupun jawaban provider hilang. Selama itu percobaan baru ditolak untuk semua metode, dan percobaan OVO yang hilang tidak diganti otomatis. Kunci dibuka lebih awal hanya jika provider menyatakan gagal atau kedaluwarsa, atau jika permintaannya pasti tidak dibuat. Pencarian yang kosong tidak membukanya. `OVO_LOCK` harus lebih lama dari masa bayar di provider, yaitu 15 menit di Xendit. Nomor ponsel pelanggan diteruskan ke provider dan tidak disimpan.
 
 Kedaluwarsa percobaan mengikuti provider jika lebih cepat dari yang diminta. Tautan DANA dan ShopeePay di Xendit, misalnya, habis 30 menit setelah dibuat.
 
