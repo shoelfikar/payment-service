@@ -48,7 +48,7 @@ func TestCallers(t *testing.T) {
 			for _, m := range info.Methods {
 				want := codes.PermissionDenied
 				if service == "gateway-service" {
-					want = map[string]codes.Code{"CreatePayment": codes.Unavailable, "GetPayment": codes.NotFound, "GetCheckout": codes.Unavailable, "AdminListPayments": codes.Unavailable, "AdminGetPayment": codes.NotFound}[m.Name]
+					want = map[string]codes.Code{"CreatePayment": codes.Unavailable, "CreateRefund": codes.InvalidArgument, "GetPayment": codes.NotFound, "GetCheckout": codes.Unavailable, "AdminListPayments": codes.Unavailable, "AdminGetPayment": codes.NotFound}[m.Name]
 				}
 				err := conn.Invoke(t.Context(), "/"+name+"/"+m.Name, &emptypb.Empty{}, &emptypb.Empty{})
 				if status.Code(err) != want {

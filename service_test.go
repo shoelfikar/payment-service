@@ -102,6 +102,7 @@ type provider struct {
 	find    func() ([]*providerv1.Transaction, error)
 	finds   atomic.Int32
 	gone    atomic.Bool // SelectProvider finds nothing
+	bank    *bank       // answers about refunds
 }
 
 func (p *provider) SelectProvider(_ context.Context, r *providerv1.SelectProviderRequest) (*providerv1.SelectProviderResponse, error) {
@@ -159,6 +160,20 @@ func (c client) FindTransactions(ctx context.Context, r *providerv1.FindTransact
 		return nil, err
 	}
 	return c.provider.FindTransactions(ctx, r)
+}
+
+func (c client) FindRefunds(ctx context.Context, r *providerv1.FindRefundsRequest, _ ...grpc.CallOption) (*providerv1.FindRefundsResponse, error) {
+	if err := limited(ctx); err != nil {
+		return nil, err
+	}
+	return c.bank.find(r)
+}
+
+func (c client) CreateRefund(ctx context.Context, r *providerv1.CreateRefundRequest, _ ...grpc.CallOption) (*providerv1.CreateRefundResponse, error) {
+	if err := limited(ctx); err != nil {
+		return nil, err
+	}
+	return c.bank.create(r)
 }
 
 func outcome(o providerv1.Outcome) func(context.Context) (*providerv1.CreateTransactionResponse, error) {

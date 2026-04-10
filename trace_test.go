@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
+	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
 	"github.com/shoelfikar/payment-shared/kit/events"
 )
@@ -169,4 +170,19 @@ func TestPaymentTrace(t *testing.T) {
 		}
 	})
 
+	t.Run("a refund", func(t *testing.T) {
+		s, p := k.setup(t, confirmed)
+		p.bank = &bank{}
+		id, want := create(t, s, "refund")
+		pay(t, k, s, id, "pr-trace", 10_000)
+		spans.Reset()
+		ctx, span := tracer.Start(t.Context(), "refund request")
+		defer span.End()
+		if _, err := s.CreateRefund(ctx, &paymentv1.CreateRefundRequest{MerchantId: "m1", IdempotencyKey: id, RequestHash: []byte("1"), PaymentId: id, AmountIdr: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if got := ended("refund"); len(got) != 1 || got[0].SpanContext().TraceID().String() != want {
+			t.Errorf("the refund is not in the trace of the payment: %v", got)
+		}
+	})
 }

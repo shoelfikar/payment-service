@@ -58,6 +58,7 @@ func (r Rules) Begin(ctx context.Context, tx pgx.Tx, k Key, n New) (answer *paym
 	if err != nil {
 		return nil, nil, err
 	}
+	// The hash covers the path, so it also differs for the key of a refund.
 	if !bytes.Equal(hash, k.Hash) {
 		return nil, nil, ErrKeyReused
 	}
@@ -108,17 +109,24 @@ func storeAnswer(ctx context.Context, tx pgx.Tx, k Key, p *Payment) (*paymentv1.
 	if err != nil {
 		return nil, err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE idempotency_keys SET answer = $3 WHERE merchant_id = $1 AND key = $2 AND answer IS NULL`, k.MerchantID, k.Key, b)
+	first, b, err := keepAnswer(ctx, tx, k, b)
 	if err != nil {
 		return nil, err
 	}
-	if tag.RowsAffected() > 0 {
+	if first {
 		return &paymentv1.CreatePaymentResponse{Payment: answer}, nil
 	}
-	if err := tx.QueryRow(ctx, `SELECT answer FROM idempotency_keys WHERE merchant_id = $1 AND key = $2`, k.MerchantID, k.Key).Scan(&b); err != nil {
-		return nil, err
-	}
 	return replay(b)
+}
+
+// keepAnswer stores the answer if it is the first, and returns the first one.
+func keepAnswer(ctx context.Context, tx pgx.Tx, k Key, answer []byte) (first bool, stored []byte, err error) {
+	tag, err := tx.Exec(ctx, `UPDATE idempotency_keys SET answer = $3 WHERE merchant_id = $1 AND key = $2 AND answer IS NULL`, k.MerchantID, k.Key, answer)
+	if err != nil || tag.RowsAffected() > 0 {
+		return true, answer, err
+	}
+	err = tx.QueryRow(ctx, `SELECT answer FROM idempotency_keys WHERE merchant_id = $1 AND key = $2`, k.MerchantID, k.Key).Scan(&stored)
+	return false, stored, err
 }
 
 func replay(stored []byte) (*paymentv1.CreatePaymentResponse, error) {
@@ -157,6 +165,9 @@ func (p *Payment) Proto() *paymentv1.Payment {
 			attempt.UnknownAt = timestamppb.New(*a.UnknownAt)
 		}
 		out.Attempts = append(out.Attempts, attempt)
+	}
+	for _, f := range p.Refunds {
+		out.Refunds = append(out.Refunds, f.Proto())
 	}
 	return out
 }

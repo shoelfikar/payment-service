@@ -31,6 +31,7 @@ import (
 // callers must name every method. One that is missing refuses everyone.
 var callers = rpc.Callers{
 	paymentv1.PaymentService_CreatePayment_FullMethodName:     {"gateway-service"},
+	paymentv1.PaymentService_CreateRefund_FullMethodName:      {"gateway-service"},
 	paymentv1.PaymentService_GetPayment_FullMethodName:        {"gateway-service"},
 	paymentv1.PaymentService_GetCheckout_FullMethodName:       {"gateway-service"},
 	paymentv1.PaymentService_AdminListPayments_FullMethodName: {"gateway-service"},

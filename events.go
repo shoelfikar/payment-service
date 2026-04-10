@@ -25,13 +25,15 @@ func (s *service) providerEvent(ctx context.Context, e events.Event) (func(pgx.T
 	if err := proto.Unmarshal(e.Value, &in); err != nil {
 		return nil, err
 	}
-	// shortcut: refunds do not exist yet, so nobody asked for this one. Change it
-	// together with the refund API.
-	if in.GetSubject() != providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT {
-		return nil, fmt.Errorf("no handler for %s", in.GetSubject())
-	}
 	ctx = telemetry.With(ctx, "reference_id", in.GetReferenceId())
 	provider := strings.TrimPrefix(in.GetProvider().String(), "PROVIDER_")
+	switch in.GetSubject() {
+	case providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT:
+	case providerv1.WebhookSubject_WEBHOOK_SUBJECT_REFUND:
+		return s.refundEvent(ctx, provider, in.GetReferenceId())
+	default:
+		return nil, fmt.Errorf("no handler for %s", in.GetSubject())
+	}
 	var paymentID, attemptID, method, traceparent string
 	err := s.db.QueryRow(ctx, `SELECT payment_id, a.id, method, traceparent FROM attempts a JOIN payments p ON p.id = payment_id WHERE reference_id = $1 AND provider = $2`, in.GetReferenceId(), provider).
 		Scan(&paymentID, &attemptID, &method, &traceparent)
