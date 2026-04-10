@@ -58,8 +58,11 @@ type Payment struct {
 	CreatedAt, ExpiresAt           time.Time
 	// LockedUntil is nil when no OVO attempt blocks new attempts.
 	LockedUntil *time.Time
-	// Attempts has the oldest one first.
+	// Attempts and Refunds have the oldest one first.
 	Attempts []*Attempt
+	Refunds  []*Refund
+	// Traceparent is the trace that made the payment.
+	Traceparent string
 }
 
 type Attempt struct {
@@ -68,6 +71,7 @@ type Attempt struct {
 	Status                   AttemptStatus
 	Reason                   Reason
 	TransactionID            string
+	PaidIDR                  int64 // what came in for TransactionID
 	Instruction              *commonv1.Instruction
 	CreatedAt, ExpiresAt     time.Time
 	UnknownAt                *time.Time // when it became Unknown
@@ -214,7 +218,7 @@ func (r Rules) recordPaid(p *Payment, a *Attempt, ans Answer) result {
 		}
 		return review(extraPayment)
 	}
-	a.Status, a.Reason = Paid, ""
+	a.Status, a.Reason, a.PaidIDR = Paid, "", ans.AmountIDR
 	// A refund needs the transaction that was paid, not the one that was made.
 	a.TransactionID = cmp.Or(ans.TransactionID, a.TransactionID)
 	if p.Status == StatusPaid {

@@ -130,8 +130,8 @@ func (r Rules) Record(ctx context.Context, tx pgx.Tx, referenceID string, ans An
 				return nil, err
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE attempts SET status = $2, not_created_reason = $3, provider_transaction_id = $4, instruction = $5, unknown_at = $6, next_lookup_at = $7, expires_at = $8 WHERE id = $1`,
-			a.ID, a.Status, a.Reason, a.TransactionID, instruction, a.UnknownAt, a.NextLookup, a.ExpiresAt); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE attempts SET status = $2, not_created_reason = $3, provider_transaction_id = $4, instruction = $5, unknown_at = $6, next_lookup_at = $7, expires_at = $8, paid_idr = $9 WHERE id = $1`,
+			a.ID, a.Status, a.Reason, a.TransactionID, instruction, a.UnknownAt, a.NextLookup, a.ExpiresAt, a.PaidIDR); err != nil {
 			return nil, err
 		}
 		if err := savePayment(ctx, tx, p); err != nil {
@@ -290,20 +290,20 @@ func read(ctx context.Context, tx pgx.Tx, id, lock string) (*Payment, time.Time,
 	return p, now, err
 }
 
-const paymentColumns = "id, merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at, locked_until"
+const paymentColumns = "id, merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at, locked_until, traceparent"
 
 // columns has a place for each of paymentColumns.
 func (p *Payment) columns() []any {
-	return []any{&p.ID, &p.MerchantID, &p.OrderReference, &p.AmountIDR, &p.Status, &p.CheckoutToken, &p.CreatedAt, &p.ExpiresAt, &p.LockedUntil}
+	return []any{&p.ID, &p.MerchantID, &p.OrderReference, &p.AmountIDR, &p.Status, &p.CheckoutToken, &p.CreatedAt, &p.ExpiresAt, &p.LockedUntil, &p.Traceparent}
 }
 
-// readAttempts fills in the attempts of the payments.
+// readAttempts fills in the attempts of the payments and their refunds.
 func readAttempts(ctx context.Context, tx pgx.Tx, payments ...*Payment) error {
 	byID := map[string]*Payment{}
 	for _, p := range payments {
 		byID[p.ID] = p
 	}
-	rows, err := tx.Query(ctx, `SELECT payment_id, id, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, instruction, created_at, expires_at, unknown_at, next_lookup_at
+	rows, err := tx.Query(ctx, `SELECT payment_id, id, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, instruction, created_at, expires_at, unknown_at, next_lookup_at, paid_idr
 		FROM attempts WHERE payment_id = ANY($1) ORDER BY number`, slices.Collect(maps.Keys(byID)))
 	if err != nil {
 		return err
@@ -313,7 +313,7 @@ func readAttempts(ctx context.Context, tx pgx.Tx, payments ...*Payment) error {
 		a := &Attempt{}
 		var paymentID string
 		var instruction []byte
-		if err := rows.Scan(&paymentID, &a.ID, &a.Method, &a.Provider, &a.ReferenceID, &a.ProviderKey, &a.Status, &a.Reason, &a.TransactionID, &instruction, &a.CreatedAt, &a.ExpiresAt, &a.UnknownAt, &a.NextLookup); err != nil {
+		if err := rows.Scan(&paymentID, &a.ID, &a.Method, &a.Provider, &a.ReferenceID, &a.ProviderKey, &a.Status, &a.Reason, &a.TransactionID, &instruction, &a.CreatedAt, &a.ExpiresAt, &a.UnknownAt, &a.NextLookup, &a.PaidIDR); err != nil {
 			return err
 		}
 		if instruction != nil {
@@ -324,7 +324,10 @@ func readAttempts(ctx context.Context, tx pgx.Tx, payments ...*Payment) error {
 		}
 		byID[paymentID].Attempts = append(byID[paymentID].Attempts, a)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return readRefunds(ctx, tx, payments...)
 }
 
 // clock is the time in Postgres, because the clocks of servers can differ.

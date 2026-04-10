@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -178,12 +179,21 @@ func (s *service) explain(ctx context.Context, merchantID, orderReference string
 		return refuse(codes.Aborted, paymentv1.ErrorReason_ERROR_REASON_REQUEST_IN_PROGRESS, err.Error())
 	case errors.Is(err, payment.ErrKeyReused):
 		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_IDEMPOTENCY_KEY_REUSED, err.Error())
+	case errors.Is(err, payment.ErrNotRefundable):
+		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_NOT_REFUNDABLE, err.Error())
+	case errors.Is(err, payment.ErrAttemptIDRequired):
+		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_ATTEMPT_ID_REQUIRED, err.Error())
+	case errors.Is(err, payment.ErrRefundInProgress):
+		return refuse(codes.Aborted, paymentv1.ErrorReason_ERROR_REASON_REFUND_IN_PROGRESS, err.Error())
 	case errors.Is(err, payment.ErrOrderReferenceUsed):
 		var id string
 		if err := s.db.QueryRow(ctx, `SELECT id FROM payments WHERE merchant_id = $1 AND order_reference = $2`, merchantID, orderReference).Scan(&id); err != nil {
 			return s.explain(ctx, "", "", err)
 		}
 		return refuse(codes.AlreadyExists, paymentv1.ErrorReason_ERROR_REASON_ORDER_REFERENCE_USED, err.Error(), "payment_id", id)
+	}
+	if e, ok := errors.AsType[payment.TooLargeError](err); ok {
+		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_REFUND_TOO_LARGE, err.Error(), "refundable_idr", strconv.FormatInt(e.LeftIDR, 10))
 	}
 	slog.ErrorContext(ctx, "database error", "err", err)
 	// Postgres answered, and it is not shutting down or out of connections.
