@@ -16,6 +16,7 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -331,7 +332,7 @@ func TestRefunds(t *testing.T) {
 				_, err = s.CreateRefund(t.Context(), ask(id, "second", 6000))
 				wantRefused(t, err, codes.FailedPrecondition, tooLarge)
 				want(t, id, "SUCCEEDED 6000")
-			case tt.want == "UNKNOWN": // F4-T6 ends these
+			case tt.want == "UNKNOWN": // see TestRefundLookups
 				wantRefused(t, err, codes.Aborted, inProgress)
 				want(t, id, "UNKNOWN 6000")
 			case err != nil:
@@ -547,21 +548,23 @@ func pay(t *testing.T, k lookupTest, s *service, id, transactionID string, amoun
 	}
 }
 
-// Attempts that were paid before refunds existed get their limit too.
-func TestOldPayments(t *testing.T) {
-	pool := testDB(t)
-	if _, err := pool.Exec(t.Context(), `CREATE DATABASE old`); err != nil {
+// upgrade fills a database that has only the migrations before one, and then
+// runs the rest.
+func upgrade(t *testing.T, pool *pgxpool.Pool, from, data string) *pgxpool.Pool {
+	t.Helper()
+	name := "before_" + from
+	if _, err := pool.Exec(t.Context(), `CREATE DATABASE `+name); err != nil {
 		t.Fatal(err)
 	}
 	config := pool.Config().ConnConfig
-	t.Setenv("DATABASE_URL", fmt.Sprintf("postgres://%s:%s@%s:%d/old?sslmode=disable", config.User, config.Password, config.Host, config.Port))
+	t.Setenv("DATABASE_URL", fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable", config.User, config.Password, config.Host, config.Port, name))
 	before := fstest.MapFS{}
 	names, err := fs.Glob(migrations, "migrations/*.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range names {
-		if name < "migrations/00009" {
+		if name < "migrations/"+from {
 			b, err := fs.ReadFile(migrations, name)
 			if err != nil {
 				t.Fatal(err)
@@ -573,14 +576,7 @@ func TestOldPayments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := old.Exec(t.Context(), `
-		INSERT INTO payments (id, merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at) VALUES ('00000000-0000-0000-0000-000000000001', 'm1', 'o1', 10000, 'PAID', 't1', now(), now());
-		INSERT INTO attempts (id, payment_id, number, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, created_at, expires_at)
-			SELECT ('00000000-0000-0000-0000-00000000000' || n)::uuid, '00000000-0000-0000-0000-000000000001', n, 'QRIS', 'XENDIT', 'ref' || n, 'key' || n, s, '', 'pr-' || n, now(), now()
-			FROM (VALUES (1, 'PAID'), (2, 'PAID'), (3, 'FAILED')) v (n, s);
-		INSERT INTO review_items (id, attempt_id, provider, provider_transaction_id, amount_idr, reason, created_at) VALUES
-			('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000001', 'XENDIT', 'pr-second', 5, 'EXTRA_PAYMENT', now()),
-			('00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000002', 'XENDIT', 'pr-2', 9000, 'WRONG_AMOUNT', now())`); err != nil {
+	if _, err := old.Exec(t.Context(), data); err != nil {
 		t.Fatal(err)
 	}
 	old.Close()
@@ -588,9 +584,41 @@ func TestOldPayments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer now.Close()
-	rows, _ := now.Query(t.Context(), `SELECT paid_idr FROM attempts ORDER BY number`)
-	if got, err := pgx.CollectRows(rows, pgx.RowTo[int64]); err != nil || !slices.Equal(got, []int64{10_000, 9000, 0}) {
-		t.Errorf("got %v, %v", got, err)
-	}
+	t.Cleanup(now.Close)
+	return now
+}
+
+// Rows that are older than a column get a value that fits.
+func TestOldRows(t *testing.T) {
+	pool := testDB(t)
+	const payments = `
+		INSERT INTO payments (id, merchant_id, order_reference, amount_idr, status, checkout_token, created_at, expires_at) VALUES ('00000000-0000-0000-0000-000000000001', 'm1', 'o1', 10000, 'PAID', 't1', now(), now());
+		INSERT INTO attempts (id, payment_id, number, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, created_at, expires_at)
+			SELECT ('00000000-0000-0000-0000-00000000000' || n)::uuid, '00000000-0000-0000-0000-000000000001', n, 'QRIS', 'XENDIT', 'ref' || n, 'key' || n, s, '', 'pr-' || n, now(), now()
+			FROM (VALUES (1, 'PAID'), (2, 'PAID'), (3, 'FAILED')) v (n, s);`
+
+	t.Run("a paid attempt gets its limit", func(t *testing.T) {
+		now := upgrade(t, pool, "00009", payments+`
+			INSERT INTO review_items (id, attempt_id, provider, provider_transaction_id, amount_idr, reason, created_at) VALUES
+				('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000001', 'XENDIT', 'pr-second', 5, 'EXTRA_PAYMENT', now()),
+				('00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000002', 'XENDIT', 'pr-2', 9000, 'WRONG_AMOUNT', now())`)
+		rows, _ := now.Query(t.Context(), `SELECT paid_idr FROM attempts ORDER BY number`)
+		if got, err := pgx.CollectRows(rows, pgx.RowTo[int64]); err != nil || !slices.Equal(got, []int64{10_000, 9000, 0}) {
+			t.Errorf("got %v, %v", got, err)
+		}
+	})
+
+	t.Run("a refund that is not done is looked up", func(t *testing.T) {
+		now := upgrade(t, pool, "00010", payments+`
+			INSERT INTO refunds (id, attempt_id, amount_idr, status, reference_id, provider_key, provider_refund_id, provider_code, created_at)
+				SELECT ('00000000-0000-0000-0000-00000000000' || n)::uuid, '00000000-0000-0000-0000-000000000001', 1, s, 'refund' || n, 'refundkey' || n, '', '', now()
+				FROM (VALUES (1, 'SUCCEEDED'), (2, 'FAILED'), (3, 'PENDING')) v (n, s)`)
+		l, err := payment.ClaimRefundLookup(t.Context(), now)
+		if err != nil || l == nil || !strings.HasSuffix(l.RefundID, "3") {
+			t.Errorf("got %v, %v", l, err)
+		}
+		if l, err := payment.ClaimRefundLookup(t.Context(), now); err != nil || l != nil {
+			t.Errorf("also got %v, %v", l, err)
+		}
+	})
 }

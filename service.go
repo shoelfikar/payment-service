@@ -185,6 +185,8 @@ func (s *service) explain(ctx context.Context, merchantID, orderReference string
 		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_ATTEMPT_ID_REQUIRED, err.Error())
 	case errors.Is(err, payment.ErrRefundInProgress):
 		return refuse(codes.Aborted, paymentv1.ErrorReason_ERROR_REASON_REFUND_IN_PROGRESS, err.Error())
+	case errors.Is(err, payment.ErrRefundNotInReview):
+		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_REFUND_NOT_IN_REVIEW, err.Error())
 	case errors.Is(err, payment.ErrOrderReferenceUsed):
 		var id string
 		if err := s.db.QueryRow(ctx, `SELECT id FROM payments WHERE merchant_id = $1 AND order_reference = $2`, merchantID, orderReference).Scan(&id); err != nil {

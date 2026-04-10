@@ -10,7 +10,7 @@ import (
 
 // Random answers in a random order never let more money out than came in.
 func TestRandomRefunds(t *testing.T) {
-	statuses := []RefundStatus{RefundUnknown, RefundPending, RefundSucceeded, RefundFailed}
+	statuses := []RefundStatus{RefundUnknown, RefundPending, RefundNeedsReview, RefundSucceeded, RefundFailed}
 	rapid.Check(t, func(t *rapid.T) {
 		p := &Payment{Attempts: []*Attempt{{ID: "a", Status: Paid, PaidIDR: 10}, {ID: "b", Status: Paid, PaidIDR: 5}, {ID: "c", Status: Failed}}}
 		held := func(attempt string) (sum int64, active int) {
@@ -29,7 +29,7 @@ func TestRandomRefunds(t *testing.T) {
 			if len(p.Refunds) == 0 || rapid.Bool().Draw(t, "new") {
 				f := &Refund{AttemptID: rapid.SampledFrom([]string{"a", "b", "c", ""}).Draw(t, "attempt"), AmountIDR: rapid.Int64Range(1, 11).Draw(t, "amount")}
 				before, active := held(f.AttemptID)
-				err := p.startRefund(f, time.Now())
+				err := p.startRefund(f, time.Now(), time.Second)
 				if tooLarge, ok := errors.AsType[TooLargeError](err); ok && tooLarge.LeftIDR < 0 {
 					t.Fatalf("%d left", tooLarge.LeftIDR)
 				}

@@ -36,9 +36,11 @@ type lookupTest struct{ pool *pgxpool.Pool }
 // last function also answers all later ones.
 func (k lookupTest) setup(t *testing.T, creates ...createFunc) (*service, *provider) {
 	t.Helper()
-	// Attempts of earlier tests must not reach this provider.
-	if _, err := k.pool.Exec(t.Context(), `UPDATE attempts SET next_lookup_at = '2100-01-01' WHERE next_lookup_at IS NOT NULL`); err != nil {
-		t.Fatal(err)
+	// Attempts and refunds of earlier tests must not reach this provider.
+	for _, table := range []string{"attempts", "refunds"} {
+		if _, err := k.pool.Exec(t.Context(), `UPDATE `+table+` SET next_lookup_at = '2100-01-01' WHERE next_lookup_at IS NOT NULL`); err != nil {
+			t.Fatal(err)
+		}
 	}
 	p := &provider{}
 	p.create = func(ctx context.Context) (*providerv1.CreateTransactionResponse, error) {
@@ -61,6 +63,7 @@ func (k lookupTest) advance(t *testing.T, id string, d time.Duration) {
 	for _, q := range []string{
 		`UPDATE payments SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval, locked_until = locked_until - $2::interval WHERE id = $1`,
 		`UPDATE attempts SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval, unknown_at = unknown_at - $2::interval, next_lookup_at = next_lookup_at - $2::interval WHERE payment_id = $1`,
+		`UPDATE refunds SET created_at = created_at - $2::interval, next_lookup_at = next_lookup_at - $2::interval WHERE attempt_id IN (SELECT id FROM attempts WHERE payment_id = $1)`,
 	} {
 		if _, err := k.pool.Exec(t.Context(), q, id, d); err != nil {
 			t.Fatal(err)

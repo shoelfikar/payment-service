@@ -24,13 +24,22 @@ Percobaan yang belum dibayar atau hasilnya belum diketahui diperiksa ke provider
 
 Percobaan OVO mengunci pembayaran selama `OVO_LOCK`, karena permintaannya mungkin sudah muncul di ponsel pelanggan walaupun jawaban provider hilang. Selama itu percobaan baru ditolak untuk semua metode, dan percobaan OVO yang hilang tidak diganti otomatis. Kunci dibuka lebih awal hanya jika provider menyatakan gagal atau kedaluwarsa, atau jika permintaannya pasti tidak dibuat. Pencarian yang kosong tidak membukanya. `OVO_LOCK` harus lebih lama dari masa bayar di provider, yaitu 15 menit di Xendit. Nomor ponsel pelanggan diteruskan ke provider dan tidak disimpan.
 
-Refund mengembalikan uang dari satu percobaan yang lunas, paling banyak sejumlah uang yang masuk di percobaan itu. Refund disimpan sebelum provider dipanggil, lalu dikirim tepat satu kali, karena Xendit mengembalikan uang lagi untuk `reference_id` yang sama. Selama satu refund belum selesai, refund lain untuk percobaan itu ditolak. Daftar refund di provider dibaca sebelum tiap refund baru dan saat webhook refund datang. Refund yang tercatat gagal tetapi ada di daftar itu dihitung lagi. Refund yang tidak ada di daftar tetap `UNKNOWN` dan menahan refund berikutnya.
+Refund mengembalikan uang dari satu percobaan yang lunas, paling banyak sejumlah uang yang masuk di percobaan itu. Refund disimpan sebelum provider dipanggil, lalu dikirim tepat satu kali, karena Xendit mengembalikan uang lagi untuk `reference_id` yang sama. Selama satu refund belum selesai, refund lain untuk percobaan itu ditolak. Daftar refund di provider dibaca sebelum tiap refund baru, saat webhook refund datang, dan secara berkala. Pemeriksaan pertama berjalan 30 detik setelah refund dibuat. Jedanya berlipat dua sampai satu jam, lalu menjadi sekali sehari setelah hari pertama.
+
+| Keadaan di daftar provider | Status refund |
+|---|---|
+| Ada | Mengikuti provider. Refund yang tercatat gagal tetapi ada di daftar dihitung lagi |
+| Tidak ada, dan provider menolak dengan `REFUND_IN_PROGRESS` atau `INELIGIBLE_TRANSACTION` | `FAILED` setelah satu menit. Penolakan itu saja tidak cukup, karena bisa menyesatkan |
+| Tidak ada, dan tidak ada penolakan | `NEEDS_REVIEW` setelah 24 jam, lalu admin memutuskan |
+| Daftar gagal dibaca | Tidak berubah |
+
+Refund yang belum selesai, termasuk `NEEDS_REVIEW`, menahan refund berikutnya. Keputusan admin tidak memindahkan uang. Admin, catatan, dan waktunya disimpan di `refund_decisions`.
 
 Kedaluwarsa percobaan mengikuti provider jika lebih cepat dari yang diminta. Tautan DANA dan ShopeePay di Xendit, misalnya, habis 30 menit setelah dibuat.
 
 `OTEL_EXPORTER_OTLP_ENDPOINT` adalah alamat penerima trace, misalnya `http://jaeger:4317`. Jika kosong, trace tidak dikirim, tetapi log tetap memuat `trace_id`.
 
-Satu pembayaran punya satu trace. Trace dari permintaan pembuatannya disimpan di `payments.traceparent`, lalu dilanjutkan oleh pencarian, webhook, dan notifikasi. Pencarian rutin tiap menit punya trace sendiri, supaya trace pembayaran tidak berisi ribuan span. Keduanya bisa dicari dengan tag `payment_id`.
+Satu pembayaran punya satu trace. Trace dari permintaan pembuatannya disimpan di `payments.traceparent`, lalu dilanjutkan oleh pencarian, webhook, dan notifikasi. Pencarian rutin punya trace sendiri, supaya trace pembayaran tidak berisi ribuan span. Keduanya bisa dicari dengan tag `payment_id`.
 
 Uji penyimpanan memakai Postgres di container, dan dilewati jika Docker tidak ada.
 
