@@ -7,8 +7,11 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -56,13 +59,13 @@ func (s *service) CreateRefund(ctx context.Context, r *paymentv1.CreateRefundReq
 		slog.WarnContext(ctx, "cannot read the refunds at the provider", "err", err)
 		return nil, refuse(codes.Unavailable, paymentv1.ErrorReason_ERROR_REASON_PROVIDERS_UNAVAILABLE, "the refunds at the provider cannot be read")
 	}
-	// An earlier refund may have ended, or one that we took for failed may be
-	// there after all. This stays stored even if the new refund is refused.
-	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error { return s.rules.RecordRefunds(ctx, tx, p.ID, answers...) }); err != nil {
-		return nil, s.explain(ctx, "", "", err)
-	}
 	if providerPaymentID == "" {
 		return nil, refuse(codes.Aborted, paymentv1.ErrorReason_ERROR_REASON_REFUND_NOT_READY, "the provider has no ID for this payment yet")
+	}
+	// An earlier refund may have ended, or one that we took for failed may be
+	// there after all. This stays stored even if the new refund is refused.
+	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error { return s.rules.RecordRefundList(ctx, tx, p.ID, a.ID, answers) }); err != nil {
+		return nil, s.explain(ctx, "", "", err)
 	}
 
 	var f *payment.Refund
@@ -115,7 +118,8 @@ func (s *service) sendRefund(ctx context.Context, a *payment.Attempt, f *payment
 }
 
 // findRefunds returns what the provider knows about the refunds of an attempt, and
-// the ID that a new refund needs. The ID is empty if the provider has none yet.
+// the ID that a new refund needs. The ID is empty if the provider has none yet,
+// and then there is no list either.
 func (s *service) findRefunds(ctx context.Context, a *payment.Attempt) (answers []payment.RefundAnswer, providerPaymentID string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, findTimeout)
 	defer cancel()
@@ -125,14 +129,15 @@ func (s *service) findRefunds(ctx context.Context, a *payment.Attempt) (answers 
 		ReferenceId: a.ReferenceID, ProviderTransactionId: a.TransactionID,
 	})
 	for _, f := range res.GetRefunds() {
-		if ans, ok := toRefundAnswer(f); ok {
-			answers = append(answers, ans)
-		}
+		// One with a status that we do not know stays in the list. It changes
+		// nothing, but the refund is not missing.
+		ans, _ := toRefundAnswer(f)
+		answers = append(answers, ans)
 	}
 	return answers, res.GetProviderPaymentId(), err
 }
 
-// toRefundAnswer is false for a status that we do not know. It changes nothing.
+// toRefundAnswer is false for a status that we do not know.
 func toRefundAnswer(f *providerv1.Refund) (payment.RefundAnswer, bool) {
 	return payment.RefundAnswer{
 		ReferenceID: f.GetReferenceId(), ProviderRefundID: f.GetProviderRefundId(), AmountIDR: f.GetAmountIdr(),
@@ -160,5 +165,86 @@ func (s *service) refundEvent(ctx context.Context, provider, referenceID string)
 	if !slices.ContainsFunc(answers, func(ans payment.RefundAnswer) bool { return ans.ReferenceID == referenceID }) {
 		return nil, errors.New("the provider sent a webhook but does not list the refund")
 	}
-	return func(tx pgx.Tx) error { return s.rules.RecordRefunds(ctx, tx, p.ID, answers...) }, nil
+	return func(tx pgx.Tx) error { return s.rules.RecordRefundList(ctx, tx, p.ID, a.ID, answers) }, nil
+}
+
+// refundLookup reads the refunds at the provider, because the webhook or the
+// answer to a refund may be lost.
+func (s *service) refundLookup(ctx context.Context, l *payment.RefundLookup) error {
+	p, err := payment.GetAny(ctx, s.db, l.PaymentID)
+	if err != nil {
+		return err
+	}
+	f := p.Refunds[slices.IndexFunc(p.Refunds, func(f *payment.Refund) bool { return f.ID == l.RefundID })]
+	a, err := p.Refundable(f.AttemptID)
+	if err != nil {
+		return err
+	}
+	ctx = telemetry.With(telemetry.With(telemetry.With(ctx, "payment_id", p.ID), "attempt_id", a.ID), "refund_id", f.ID)
+	var span trace.Span
+	if l.Waiting {
+		ctx, span = inPaymentTrace(ctx, "refund lookup", p.Traceparent)
+	} else {
+		ctx, span = otel.Tracer("payment-service").Start(ctx, "refund lookup") // see lookup
+	}
+	defer span.End()
+
+	if f.Status == payment.RefundSending {
+		// The process that sent it is gone. It is never sent again.
+		f.Status = payment.RefundUnknown
+		if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+			return s.rules.RecordRefund(ctx, tx, p.ID, payment.RefundAnswer{ReferenceID: f.ReferenceID, Status: f.Status})
+		}); err != nil {
+			return err
+		}
+	}
+	list, providerPaymentID, err := s.findRefunds(ctx, a)
+	if err != nil || providerPaymentID == "" {
+		// This proves nothing. The next lookup has its time already.
+		slog.WarnContext(ctx, "the provider gave no list of refunds to a lookup", "err", err)
+		return nil
+	}
+	now := f.Missing(time.Now())
+	if i := slices.IndexFunc(list, func(ans payment.RefundAnswer) bool { return ans.ReferenceID == f.ReferenceID }); i >= 0 {
+		now = list[i].Status
+	}
+	if !l.Waiting && now != f.Status {
+		var span trace.Span
+		ctx, span = inPaymentTrace(ctx, "refund lookup found a change", p.Traceparent)
+		defer span.End()
+	}
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout) // the list gets old
+	defer cancel()
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error { return s.rules.RecordRefundList(ctx, tx, p.ID, a.ID, list) })
+}
+
+// AdminDecideRefund ends a refund that the provider does not know.
+func (s *service) AdminDecideRefund(ctx context.Context, r *paymentv1.AdminDecideRefundRequest) (*paymentv1.AdminDecideRefundResponse, error) {
+	d := payment.RefundDecision{AdminID: r.GetAdminId(), Note: strings.TrimSpace(r.GetNote())}
+	switch r.GetStatus() {
+	case paymentv1.RefundStatus_REFUND_STATUS_SUCCEEDED:
+		d.Status = payment.RefundSucceeded
+	case paymentv1.RefundStatus_REFUND_STATUS_FAILED:
+		d.Status = payment.RefundFailed
+	default:
+		return nil, status.Error(codes.InvalidArgument, "the status must be SUCCEEDED or FAILED")
+	}
+	if d.AdminID == "" || d.Note == "" {
+		return nil, status.Error(codes.InvalidArgument, "the admin or the note is missing")
+	}
+	p, err := payment.GetAny(ctx, s.db, r.GetPaymentId()) // it also checks the ID
+	if err != nil {
+		return nil, s.explain(ctx, "", "", err)
+	}
+	ctx = telemetry.With(telemetry.With(ctx, "payment_id", p.ID), "refund_id", r.GetRefundId())
+	ctx, span := inPaymentTrace(ctx, "admin decides a refund", p.Traceparent)
+	defer span.End()
+	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
+		p, err = s.rules.DecideRefund(ctx, tx, p.ID, r.GetRefundId(), d)
+		return err
+	}); err != nil {
+		return nil, s.explain(ctx, "", "", err)
+	}
+	slog.InfoContext(ctx, "an admin ended a refund", "to", d.Status, "admin_id", d.AdminID)
+	return &paymentv1.AdminDecideRefundResponse{Payment: p.Proto()}, nil
 }

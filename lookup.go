@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 
@@ -25,21 +26,30 @@ const (
 	lookupIdle = 250 * time.Millisecond
 )
 
-// lookups asks the providers about unknown attempts until ctx ends. Every
-// instance may run it.
+// lookups asks the providers about unknown attempts and refunds until ctx ends.
+// Every instance may run it.
 func (s *service) lookups(ctx context.Context) error {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() { poll(ctx, s.db, payment.ClaimRefundLookup, s.refundLookup) })
+	poll(ctx, s.db, payment.ClaimLookup, s.lookup)
+	return nil
+}
+
+// poll handles what claim returns, several at the same time. It ends with ctx.
+func poll[T any](ctx context.Context, db *pgxpool.Pool, claim func(context.Context, *pgxpool.Pool) (*T, error), handle func(context.Context, *T) error) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	slots := make(chan struct{}, maxLookups)
 	for {
 		wait := time.Duration(0)
 		slots <- struct{}{}
-		l, err := payment.ClaimLookup(ctx, s.db)
+		l, err := claim(ctx, db)
 		if err == nil && l != nil {
 			wg.Go(func() {
 				defer func() { <-slots }()
-				if err := s.lookup(ctx, l); err != nil && ctx.Err() == nil {
-					slog.ErrorContext(ctx, "lookup failed", "attempt_id", l.AttemptID, "err", err)
+				if err := handle(ctx, l); err != nil && ctx.Err() == nil {
+					slog.ErrorContext(ctx, "lookup failed", "lookup", *l, "err", err)
 				}
 			})
 		} else {
@@ -52,7 +62,7 @@ func (s *service) lookups(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-time.After(wait):
 		}
 	}

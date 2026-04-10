@@ -184,5 +184,17 @@ func TestPaymentTrace(t *testing.T) {
 		if got := ended("refund"); len(got) != 1 || got[0].SpanContext().TraceID().String() != want {
 			t.Errorf("the refund is not in the trace of the payment: %v", got)
 		}
+		// Late lookups are in it only if they find something.
+		k.advance(t, id, time.Hour)
+		k.dueRefunds(t, s)
+		if got := ended("refund lookup"); len(got) != 1 || got[0].SpanContext().TraceID().String() == want {
+			t.Errorf("a routine lookup is in the trace of the payment: %v", got)
+		}
+		p.bank.settle(refundSucceeded)
+		k.advance(t, id, 2*time.Hour)
+		k.dueRefunds(t, s)
+		if got := ended("refund lookup found a change"); len(got) != 1 || got[0].SpanContext().TraceID().String() != want {
+			t.Errorf("the change is not in the trace of the payment: %v", got)
+		}
 	})
 }
