@@ -37,6 +37,8 @@ var callers = rpc.Callers{
 	paymentv1.PaymentService_AdminListPayments_FullMethodName: {"gateway-service"},
 	paymentv1.PaymentService_AdminGetPayment_FullMethodName:   {"gateway-service"},
 	paymentv1.PaymentService_AdminDecideRefund_FullMethodName: {"gateway-service"},
+	paymentv1.PaymentService_AdminListReviews_FullMethodName:  {"gateway-service"},
+	paymentv1.PaymentService_AdminCloseReview_FullMethodName:  {"gateway-service"},
 }
 
 //go:embed migrations

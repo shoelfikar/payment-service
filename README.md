@@ -35,6 +35,13 @@ Refund mengembalikan uang dari satu percobaan yang lunas, paling banyak sejumlah
 
 Refund yang belum selesai, termasuk `NEEDS_REVIEW`, menahan refund berikutnya. Keputusan admin tidak memindahkan uang. Admin, catatan, dan waktunya disimpan di `refund_decisions`.
 
+Uang yang tidak melunasi pembayaran masuk ke `review_items`, satu baris per ID transaksi provider. Itu terjadi jika pembayarannya sudah lunas, termasuk saat satu `reference_id` dibayar dua kali, atau jika jumlahnya berbeda dari tagihan. Uang itu tidak pernah dikembalikan otomatis. Barisnya selesai dengan salah satu cara ini:
+
+- Semua uang transaksi itu sudah kembali lewat refund yang berhasil. Refund sebagian belum menutupnya. Jika satu percobaan menerima beberapa transaksi, refund hanya mengembalikan transaksi pertama, sehingga baris transaksi lain tetap terbuka.
+- Admin menanganinya di luar sistem dan menulis catatan. Admin, catatan, dan waktunya disimpan di baris itu.
+
+`paid_at` adalah waktu bayar dari provider. Jika provider tidak menyebutkannya, isinya waktu saat pembayaran itu diketahui.
+
 Kedaluwarsa percobaan mengikuti provider jika lebih cepat dari yang diminta. Tautan DANA dan ShopeePay di Xendit, misalnya, habis 30 menit setelah dibuat.
 
 `OTEL_EXPORTER_OTLP_ENDPOINT` adalah alamat penerima trace, misalnya `http://jaeger:4317`. Jika kosong, trace tidak dikirim, tetapi log tetap memuat `trace_id`.

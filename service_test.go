@@ -100,6 +100,7 @@ type provider struct {
 	returns atomic.Value // the return address of the last create
 	phone   atomic.Value // the phone of the last create
 	find    func() ([]*providerv1.Transaction, error)
+	known   map[string][]*providerv1.Transaction // by reference, replaces find
 	finds   atomic.Int32
 	gone    atomic.Bool // SelectProvider finds nothing
 	bank    *bank       // answers about refunds
@@ -126,6 +127,9 @@ func (p *provider) FindTransactions(_ context.Context, r *providerv1.FindTransac
 	p.finds.Add(1)
 	if r.GetMethod() != cmp.Or(p.method, commonv1.Method_METHOD_QRIS) {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
+	}
+	if p.known != nil {
+		return &providerv1.FindTransactionsResponse{Transactions: p.known[r.GetReferenceId()]}, nil
 	}
 	found, err := p.find()
 	return &providerv1.FindTransactionsResponse{Transactions: found}, err
