@@ -14,6 +14,7 @@ import (
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
+	"github.com/shoelfikar/payment-shared/kit/support"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
 )
 
@@ -163,6 +164,9 @@ func (p *Payment) Proto() *paymentv1.Payment {
 		}
 		if a.UnknownAt != nil {
 			attempt.UnknownAt = timestamppb.New(*a.UnknownAt)
+		}
+		if support.Refunds(attempt.Provider, attempt.Method) && !a.HandledOutside {
+			attempt.RefundableIdr, _ = p.left(a)
 		}
 		out.Attempts = append(out.Attempts, attempt)
 	}

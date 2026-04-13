@@ -76,6 +76,9 @@ type Attempt struct {
 	CreatedAt, ExpiresAt     time.Time
 	UnknownAt                *time.Time // when it became Unknown
 	NextLookup               *time.Time
+	// HandledOutside is true if an admin ended the review of this money without a
+	// refund.
+	HandledOutside bool
 }
 
 // Answer is what the API of a provider says about an attempt.

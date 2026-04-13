@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -41,7 +42,7 @@ func (s *service) AdminCloseReview(ctx context.Context, r *paymentv1.AdminCloseR
 		return nil, s.explain(ctx, "", "", err)
 	}
 	ctx = telemetry.With(telemetry.With(ctx, "payment_id", v.PaymentID), "attempt_id", v.AttemptID)
-	if err := payment.CloseReview(ctx, s.db, v.ID, r.GetAdminId(), note); err != nil {
+	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error { return payment.CloseReview(ctx, tx, v, r.GetAdminId(), note) }); err != nil {
 		return nil, s.explain(ctx, "", "", err)
 	}
 	slog.InfoContext(ctx, "an admin ended a review", "review_id", v.ID, "admin_id", r.GetAdminId())

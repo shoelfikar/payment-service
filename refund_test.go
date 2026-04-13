@@ -180,6 +180,59 @@ func TestRefunds(t *testing.T) {
 		k.check(t, id, "PAID", "PAID+")
 	})
 
+	t.Run("made by admins", func(t *testing.T) {
+		s, b, id := paid(t, "admin", 10_000)
+		b.status, b.delay = refundSucceeded, 50*time.Millisecond
+		by := func(admin, key string, amount int64) *paymentv1.AdminCreateRefundRequest {
+			return &paymentv1.AdminCreateRefundRequest{AdminId: admin, IdempotencyKey: id + key, RequestHash: fmt.Appendf(nil, "%s %d", id, amount), PaymentId: id, AmountIdr: amount}
+		}
+		if _, err := s.AdminCreateRefund(t.Context(), by("", "", 1000)); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("without an admin: got %v", err)
+		}
+
+		// A double click sends the same form twice.
+		var wg sync.WaitGroup
+		made := make([]*paymentv1.AdminCreateRefundResponse, 5)
+		for i := range made {
+			wg.Go(func() {
+				res, err := s.AdminCreateRefund(t.Context(), by("admin1", "", 1000))
+				if code, _, _ := reason(err); err != nil && code != codes.Aborted { // the first one is on its way
+					t.Error(err)
+				}
+				made[i] = res
+			})
+		}
+		wg.Wait()
+		again, err := s.AdminCreateRefund(t.Context(), by("admin1", "", 1000))
+		if err != nil || !again.GetReplayed() || again.GetRefund().GetStatus() != paymentv1.RefundStatus_REFUND_STATUS_SUCCEEDED {
+			t.Fatalf("got %v, %v", again, err)
+		}
+		for _, res := range made {
+			if res != nil && res.GetRefund().GetId() != again.GetRefund().GetId() {
+				t.Errorf("got %v and %v", res, again)
+			}
+		}
+		if b.sent != 1 {
+			t.Errorf("%d sent", b.sent)
+		}
+		_, err = s.AdminCreateRefund(t.Context(), by("admin1", "", 2000))
+		wantRefused(t, err, codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_IDEMPOTENCY_KEY_REUSED)
+
+		// The same key of another admin, and of the merchant, is another refund.
+		if res, err := s.AdminCreateRefund(t.Context(), by("admin2", "", 1000)); err != nil || res.GetReplayed() {
+			t.Errorf("got %v, %v", res, err)
+		}
+		if res, err := s.CreateRefund(t.Context(), ask(id, "", 1000)); err != nil || res.GetReplayed() {
+			t.Errorf("got %v, %v", res, err)
+		}
+		want(t, id, "SUCCEEDED 1000", "SUCCEEDED 1000", "SUCCEEDED 1000")
+		other := by("admin1", "missing", 1000)
+		other.PaymentId = "x"
+		if _, err := s.AdminCreateRefund(t.Context(), other); status.Code(err) != codes.NotFound {
+			t.Errorf("got %v", err)
+		}
+	})
+
 	t.Run("everything at once", func(t *testing.T) {
 		s, b, id := paid(t, "full", 10_000)
 		if _, err := s.CreateRefund(t.Context(), ask(id, "", 10_000)); err != nil || b.returned() != 10_000 {

@@ -13,6 +13,7 @@ import (
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
+	"github.com/shoelfikar/payment-shared/kit/support"
 )
 
 // Review is money that did not settle its payment.
@@ -26,6 +27,11 @@ type Review struct {
 	PaidAt, CreatedAt             time.Time
 	DoneAt                        *time.Time
 	AdminID, Note                 string // empty if a full refund ended it
+	// RefundedIDR and Refunding are about refunds of this transaction. Own is
+	// false if the attempt was paid with another one, which is what they return.
+	Own         bool
+	RefundedIDR int64
+	Refunding   bool
 }
 
 const (
@@ -36,12 +42,15 @@ const (
 // ErrReviewDone means that nobody has to look at the money any more.
 var ErrReviewDone = errors.New("the review is done already")
 
-const reviewQuery = `SELECT r.id, payment_id, order_reference, attempt_id, method, r.provider, r.provider_transaction_id, r.amount_idr, reason, r.status, paid_at, r.created_at, done_at, admin_id, note
-	FROM review_items r JOIN attempts a ON a.id = attempt_id JOIN payments p ON p.id = payment_id `
+const reviewQuery = `SELECT r.id, payment_id, order_reference, attempt_id, method, r.provider, r.provider_transaction_id, r.amount_idr, reason, r.status, paid_at, r.created_at, done_at, admin_id, note, own, refunded, refunding
+	FROM review_items r JOIN attempts a ON a.id = attempt_id JOIN payments p ON p.id = payment_id
+		CROSS JOIN LATERAL (SELECT r.provider_transaction_id IN (a.provider_transaction_id, a.reference_id) AS own) o
+		CROSS JOIN LATERAL (SELECT coalesce(sum(amount_idr), 0)::bigint AS refunded, coalesce(bool_or(f.status <> 'SUCCEEDED'), false) AS refunding
+			FROM refunds f WHERE own AND f.attempt_id = a.id AND f.status <> 'FAILED') f `
 
 func scanReview(row pgx.CollectableRow) (*Review, error) {
 	v := &Review{}
-	return v, row.Scan(&v.ID, &v.PaymentID, &v.OrderReference, &v.AttemptID, &v.Method, &v.Provider, &v.TransactionID, &v.AmountIDR, &v.Reason, &v.Status, &v.PaidAt, &v.CreatedAt, &v.DoneAt, &v.AdminID, &v.Note)
+	return v, row.Scan(&v.ID, &v.PaymentID, &v.OrderReference, &v.AttemptID, &v.Method, &v.Provider, &v.TransactionID, &v.AmountIDR, &v.Reason, &v.Status, &v.PaidAt, &v.CreatedAt, &v.DoneAt, &v.AdminID, &v.Note, &v.Own, &v.RefundedIDR, &v.Refunding)
 }
 
 // ListReviews returns up to limit reviews, newest first, and whether there are
@@ -76,10 +85,24 @@ func GetReview(ctx context.Context, db *pgxpool.Pool, id string) (*Review, error
 	return v, err
 }
 
-// CloseReview ends a review that exists, because an admin handled the money
-// outside this system. It moves no money.
-func CloseReview(ctx context.Context, db *pgxpool.Pool, id, adminID, note string) error {
-	tag, err := db.Exec(ctx, `UPDATE review_items SET status = 'DONE', done_at = clock_timestamp(), admin_id = $2, note = $3 WHERE id = $1 AND status = 'OPEN'`, id, adminID, note)
+// CloseReview ends a review, because an admin handled the money outside this
+// system. It moves no money. An unfinished refund of the same money stops it, or
+// the customer could get the money twice.
+func CloseReview(ctx context.Context, tx pgx.Tx, v *Review, adminID, note string) error {
+	// BeginRefund takes the same lock, so only one of the two can happen.
+	p, now, err := read(ctx, tx, v.PaymentID, forUpdate)
+	if err != nil {
+		return err
+	}
+	for _, a := range p.Attempts {
+		if a.ID != v.AttemptID || v.TransactionID != a.TransactionID && v.TransactionID != a.ReferenceID {
+			continue
+		}
+		if _, active := p.left(a); active {
+			return ErrRefundInProgress
+		}
+	}
+	tag, err := tx.Exec(ctx, `UPDATE review_items SET status = 'DONE', done_at = $4, admin_id = $2, note = $3 WHERE id = $1 AND status = 'OPEN'`, v.ID, adminID, note, now)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrReviewDone
 	}
@@ -109,7 +132,10 @@ func (v *Review) Proto() *paymentv1.Review {
 		Reason: paymentv1.ReviewReason(paymentv1.ReviewReason_value["REVIEW_REASON_"+v.Reason]),
 		PaidAt: timestamppb.New(v.PaidAt), CreatedAt: timestamppb.New(v.CreatedAt),
 		Status:  paymentv1.ReviewStatus(paymentv1.ReviewStatus_value["REVIEW_STATUS_"+v.Status]),
-		AdminId: v.AdminID, Note: v.Note,
+		AdminId: v.AdminID, Note: v.Note, RefundInProgress: v.Refunding,
+	}
+	if v.Own && v.DoneAt == nil && support.Refunds(out.Provider, out.Method) {
+		out.RefundableIdr = max(v.AmountIDR-v.RefundedIDR, 0)
 	}
 	if v.DoneAt != nil {
 		out.DoneAt = timestamppb.New(*v.DoneAt)

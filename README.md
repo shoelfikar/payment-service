@@ -38,7 +38,7 @@ Refund yang belum selesai, termasuk `NEEDS_REVIEW`, menahan refund berikutnya. K
 Uang yang tidak melunasi pembayaran masuk ke `review_items`, satu baris per ID transaksi provider. Itu terjadi jika pembayarannya sudah lunas, termasuk saat satu `reference_id` dibayar dua kali, atau jika jumlahnya berbeda dari tagihan. Uang itu tidak pernah dikembalikan otomatis. Barisnya selesai dengan salah satu cara ini:
 
 - Semua uang transaksi itu sudah kembali lewat refund yang berhasil. Refund sebagian belum menutupnya. Jika satu percobaan menerima beberapa transaksi, refund hanya mengembalikan transaksi pertama, sehingga baris transaksi lain tetap terbuka.
-- Admin menanganinya di luar sistem dan menulis catatan. Admin, catatan, dan waktunya disimpan di baris itu.
+- Admin menanganinya di luar sistem dan menulis catatan. Admin, catatan, dan waktunya disimpan di baris itu. Ini ditolak selama refund untuk transaksi itu belum selesai, dan setelahnya transaksi itu tidak bisa di-refund lagi. Keduanya mengunci baris pembayaran, sehingga hanya satu yang berhasil.
 
 `paid_at` adalah waktu bayar dari provider. Jika provider tidak menyebutkannya, isinya waktu saat pembayaran itu diketahui.
 
