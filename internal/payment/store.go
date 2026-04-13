@@ -139,9 +139,9 @@ func (r Rules) Record(ctx context.Context, tx pgx.Tx, referenceID string, ans An
 		}
 	}
 	if v := res.review; v != nil {
-		tag, err := tx.Exec(ctx, `INSERT INTO review_items (id, attempt_id, provider, provider_transaction_id, amount_idr, reason, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (provider, provider_transaction_id) DO NOTHING`,
-			uuid.NewV7().String(), a.ID, a.Provider, v.TransactionID, v.AmountIDR, v.Reason, now)
+		tag, err := tx.Exec(ctx, `INSERT INTO review_items (id, attempt_id, provider, provider_transaction_id, amount_idr, reason, paid_at, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (provider, provider_transaction_id) DO NOTHING`,
+			uuid.NewV7().String(), a.ID, a.Provider, v.TransactionID, v.AmountIDR, v.Reason, v.PaidAt, v.CreatedAt)
 		if err != nil {
 			return nil, err
 		}

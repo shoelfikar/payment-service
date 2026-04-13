@@ -317,7 +317,7 @@ func applyRefund(ctx context.Context, tx pgx.Tx, f *Refund, ans RefundAnswer, no
 		}
 		slog.Log(ctx, level, "refund changed", "from", before.Status, "to", f.Status, "code", f.ProviderCode)
 	}
-	return saveRefund(ctx, tx, f)
+	return saveRefund(ctx, tx, f, now)
 }
 
 // DecideRefund ends a refund that waits for an admin. It moves no money.
@@ -339,12 +339,14 @@ func (r Rules) DecideRefund(ctx context.Context, tx pgx.Tx, paymentID, refundID 
 	if _, err := tx.Exec(ctx, `INSERT INTO refund_decisions (refund_id, admin_id, status, note, created_at) VALUES ($1, $2, $3, $4, $5)`, f.ID, d.AdminID, d.Status, d.Note, d.CreatedAt); err != nil {
 		return nil, err
 	}
-	return p, saveRefund(ctx, tx, f)
+	return p, saveRefund(ctx, tx, f, now)
 }
 
-func saveRefund(ctx context.Context, tx pgx.Tx, f *Refund) error {
-	_, err := tx.Exec(ctx, `UPDATE refunds SET status = $2, provider_refund_id = $3, provider_code = $4, next_lookup_at = $5 WHERE id = $1`, f.ID, f.Status, f.ProviderRefundID, f.ProviderCode, f.NextLookup)
-	return err
+func saveRefund(ctx context.Context, tx pgx.Tx, f *Refund, now time.Time) error {
+	if _, err := tx.Exec(ctx, `UPDATE refunds SET status = $2, provider_refund_id = $3, provider_code = $4, next_lookup_at = $5 WHERE id = $1`, f.ID, f.Status, f.ProviderRefundID, f.ProviderCode, f.NextLookup); err != nil {
+		return err
+	}
+	return closeRefunded(ctx, tx, f.AttemptID, now)
 }
 
 // RefundLookup is a refund whose result must be looked up at its provider.

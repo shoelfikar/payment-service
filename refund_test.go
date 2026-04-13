@@ -621,4 +621,19 @@ func TestOldRows(t *testing.T) {
 			t.Errorf("also got %v, %v", l, err)
 		}
 	})
+
+	t.Run("a review whose money went back is done", func(t *testing.T) {
+		now := upgrade(t, pool, "00011", payments+`
+			UPDATE attempts SET paid_idr = 10000 WHERE number < 3;
+			INSERT INTO review_items (id, attempt_id, provider, provider_transaction_id, amount_idr, reason, created_at)
+				SELECT ('00000000-0000-0000-0000-00000000000' || n)::uuid, ('00000000-0000-0000-0000-00000000000' || attempt)::uuid, 'XENDIT', tx, 10000, 'EXTRA_PAYMENT', '2026-12-28'
+				FROM (VALUES (1, 1, 'pr-1'), (2, 1, 'pr-second'), (3, 2, 'ref2')) v (n, attempt, tx);
+			INSERT INTO refunds (id, attempt_id, amount_idr, status, reference_id, provider_key, provider_refund_id, provider_code, created_at)
+				SELECT ('00000000-0000-0000-0000-00000000000' || n)::uuid, ('00000000-0000-0000-0000-00000000000' || attempt)::uuid, amount, s, 'refund' || n, 'refundkey' || n, '', '', now()
+				FROM (VALUES (1, 1, 4000, 'SUCCEEDED'), (2, 1, 6000, 'SUCCEEDED'), (3, 2, 4000, 'SUCCEEDED'), (4, 2, 6000, 'FAILED')) v (n, attempt, amount, s)`)
+		rows, _ := now.Query(t.Context(), `SELECT status FROM review_items WHERE paid_at = created_at ORDER BY id`)
+		if got, err := pgx.CollectRows(rows, pgx.RowTo[string]); err != nil || !slices.Equal(got, []string{"DONE", "OPEN", "OPEN"}) {
+			t.Errorf("got %v, %v", got, err)
+		}
+	})
 }

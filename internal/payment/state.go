@@ -85,22 +85,11 @@ type Answer struct {
 	// TransactionID may be empty. One attempt can be paid more than once, and
 	// then each payment has its own ID.
 	TransactionID string
-	AmountIDR     int64 // for Paid
+	AmountIDR     int64     // for Paid
+	PaidAt        time.Time // zero if the provider does not tell
 	Instruction   *commonv1.Instruction
 	ExpiresAt     time.Time // zero if the provider does not tell
 }
-
-// Review is money that did not settle the payment.
-type Review struct {
-	TransactionID string
-	AmountIDR     int64
-	Reason        string
-}
-
-const (
-	extraPayment = "EXTRA_PAYMENT"
-	wrongAmount  = "WRONG_AMOUNT"
-)
 
 // Rules has the limits of the state machine.
 type Rules struct {
@@ -166,7 +155,7 @@ type result struct {
 // record applies an answer about a, which is an attempt of p.
 func (r Rules) record(p *Payment, a *Attempt, ans Answer, now time.Time) result {
 	if ans.Status == Paid {
-		return r.recordPaid(p, a, ans)
+		return r.recordPaid(p, a, ans, now)
 	}
 	// A late answer can still bring what an earlier one left out.
 	a.TransactionID = cmp.Or(a.TransactionID, ans.TransactionID)
@@ -206,9 +195,9 @@ func (r Rules) record(p *Payment, a *Attempt, ans Answer, now time.Time) result 
 	return result{}
 }
 
-func (r Rules) recordPaid(p *Payment, a *Attempt, ans Answer) result {
+func (r Rules) recordPaid(p *Payment, a *Attempt, ans Answer, now time.Time) result {
 	review := func(reason string) result {
-		return result{review: &Review{cmp.Or(ans.TransactionID, a.ReferenceID), ans.AmountIDR, reason}}
+		return result{review: &Review{TransactionID: cmp.Or(ans.TransactionID, a.ReferenceID), AmountIDR: ans.AmountIDR, Reason: reason, PaidAt: cmp.Or(ans.PaidAt, now), CreatedAt: now}}
 	}
 	if a.Status == Paid {
 		known := a.TransactionID
