@@ -51,3 +51,23 @@ func TestRandomRefunds(t *testing.T) {
 		}
 	})
 }
+
+// REF-11 can bring back an old refund after a newer one succeeded.
+func TestLeft(t *testing.T) {
+	a := &Attempt{ID: "a", PaidIDR: 10_000}
+	p := &Payment{Attempts: []*Attempt{a}, Refunds: []*Refund{
+		{AttemptID: "a", AmountIDR: 1000, Status: RefundPending}, {AttemptID: "a", AmountIDR: 2000, Status: RefundSucceeded},
+		{AttemptID: "a", AmountIDR: 4000, Status: RefundFailed}, {AttemptID: "b", AmountIDR: 5000, Status: RefundPending},
+	}}
+	if left, active := p.left(a); left != 7000 || !active {
+		t.Errorf("got %d, %v", left, active)
+	}
+	p.Refunds[0].Status = RefundSucceeded
+	if left, active := p.left(a); left != 7000 || active {
+		t.Errorf("all done: got %d, %v", left, active)
+	}
+	p.Refunds[0].AmountIDR = 9000
+	if left, _ := p.left(a); left != 0 {
+		t.Errorf("too much went back: got %d", left)
+	}
+}

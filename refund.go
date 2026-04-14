@@ -25,6 +25,28 @@ import (
 
 func (s *service) CreateRefund(ctx context.Context, r *paymentv1.CreateRefundRequest) (*paymentv1.CreateRefundResponse, error) {
 	key := payment.Key{MerchantID: r.GetMerchantId(), Key: r.GetIdempotencyKey(), Hash: r.GetRequestHash()}
+	return s.refund(ctx, key, r, func() (*payment.Payment, error) { return payment.Get(ctx, s.db, r.GetMerchantId(), r.GetPaymentId()) })
+}
+
+func (s *service) AdminCreateRefund(ctx context.Context, r *paymentv1.AdminCreateRefundRequest) (*paymentv1.AdminCreateRefundResponse, error) {
+	if r.GetAdminId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "the admin is missing")
+	}
+	// An admin must not meet the keys of a merchant.
+	key := payment.Key{MerchantID: "admin:" + r.GetAdminId(), Key: r.GetIdempotencyKey(), Hash: r.GetRequestHash()}
+	res, err := s.refund(ctx, key, r, func() (*payment.Payment, error) { return payment.GetAny(ctx, s.db, r.GetPaymentId()) })
+	if err != nil {
+		return nil, err
+	}
+	return &paymentv1.AdminCreateRefundResponse{Refund: res.GetRefund(), Replayed: res.GetReplayed()}, nil
+}
+
+// refund makes the refund that r asks for, once per key. find returns the payment
+// if the caller may see it.
+func (s *service) refund(ctx context.Context, key payment.Key, r interface {
+	GetAttemptId() string
+	GetAmountIdr() int64
+}, find func() (*payment.Payment, error)) (*paymentv1.CreateRefundResponse, error) {
 	if r.GetAmountIdr() <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "the amount must be positive")
 	}
@@ -39,7 +61,7 @@ func (s *service) CreateRefund(ctx context.Context, r *paymentv1.CreateRefundReq
 	if answer != nil {
 		return answer, nil
 	}
-	p, err := payment.Get(ctx, s.db, r.GetMerchantId(), r.GetPaymentId())
+	p, err := find()
 	if err != nil {
 		return nil, s.explain(ctx, "", "", err)
 	}
@@ -78,7 +100,7 @@ func (s *service) CreateRefund(ctx context.Context, r *paymentv1.CreateRefundReq
 	if answer != nil {
 		return answer, nil
 	}
-	// The merchant may hang up now, but the refund must still get its result.
+	// The caller may hang up now, but the refund must still get its result.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerTimeout+storeTimeout)
 	defer cancel()
 	ctx = telemetry.With(ctx, "refund_id", f.ID)

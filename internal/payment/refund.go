@@ -61,6 +61,7 @@ var (
 	ErrAttemptIDRequired = errors.New("several attempts are paid, so choose one")
 	ErrRefundInProgress  = errors.New("another refund of the attempt is not finished")
 	ErrRefundNotInReview = errors.New("the refund does not wait for an admin")
+	ErrHandledOutside    = errors.New("an admin handled this money outside the system")
 )
 
 // TooLargeError means that a refund is larger than what is left.
@@ -116,24 +117,33 @@ func (p *Payment) Refundable(attemptID string) (*Attempt, error) {
 	return found, nil
 }
 
+// left returns the money of a paid attempt that did not go back, and whether a
+// refund of it is not finished.
+func (p *Payment) left(a *Attempt) (amountIDR int64, active bool) {
+	amountIDR = a.PaidIDR
+	for _, f := range p.Refunds {
+		if f.AttemptID == a.ID && f.Status != RefundFailed {
+			amountIDR -= f.AmountIDR
+			active = active || f.Status != RefundSucceeded
+		}
+	}
+	return max(amountIDR, 0), active
+}
+
 // startRefund adds a refund that is about to be sent.
 func (p *Payment) startRefund(f *Refund, now time.Time, sendTimeout time.Duration) error {
 	a, err := p.Refundable(f.AttemptID)
 	if err != nil {
 		return err
 	}
-	left := a.PaidIDR
-	for _, other := range p.Refunds {
-		if other.AttemptID != a.ID || other.Status == RefundFailed {
-			continue
-		}
-		if other.Status != RefundSucceeded {
-			return ErrRefundInProgress
-		}
-		left -= other.AmountIDR
-	}
-	if f.AmountIDR > left {
-		return TooLargeError{max(left, 0)}
+	left, active := p.left(a)
+	switch {
+	case a.HandledOutside:
+		return ErrHandledOutside
+	case active:
+		return ErrRefundInProgress
+	case f.AmountIDR > left:
+		return TooLargeError{left}
 	}
 	f.Status, f.CreatedAt = RefundSending, now
 	f.NextLookup = new(now.Add(sendTimeout))

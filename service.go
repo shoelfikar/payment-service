@@ -187,6 +187,8 @@ func (s *service) explain(ctx context.Context, merchantID, orderReference string
 		return refuse(codes.Aborted, paymentv1.ErrorReason_ERROR_REASON_REFUND_IN_PROGRESS, err.Error())
 	case errors.Is(err, payment.ErrRefundNotInReview):
 		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_REFUND_NOT_IN_REVIEW, err.Error())
+	case errors.Is(err, payment.ErrHandledOutside):
+		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_HANDLED_OUTSIDE, err.Error())
 	case errors.Is(err, payment.ErrReviewDone):
 		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_REVIEW_DONE, err.Error())
 	case errors.Is(err, payment.ErrOrderReferenceUsed):
