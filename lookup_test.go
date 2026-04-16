@@ -325,6 +325,25 @@ func TestLookups(t *testing.T) {
 		}
 	})
 
+	t.Run("a new provider order only changes new attempts", func(t *testing.T) {
+		s, p := setup(t, ambiguous)
+		p.find = finds(isPending)
+		old := order(t, s, "before")
+		p.first.Store(int32(commonv1.Provider_PROVIDER_MIDTRANS))
+		next := order(t, s, "after")
+		for id, want := range map[string]commonv1.Provider{old: commonv1.Provider_PROVIDER_XENDIT, next: commonv1.Provider_PROVIDER_MIDTRANS} {
+			advance(t, id, time.Second)
+			due(t, s)
+			if got := commonv1.Provider(p.asked.Load()); got != want {
+				t.Errorf("searched at %s, want %s", got, want)
+			}
+			var stored string
+			if err := pool.QueryRow(t.Context(), `SELECT string_agg(provider, ',') FROM attempts WHERE payment_id = $1`, id).Scan(&stored); err != nil || "PROVIDER_"+stored != want.String() {
+				t.Errorf("stored %s, %v", stored, err)
+			}
+		}
+	})
+
 	for name, find := range map[string]findFunc{
 		"E31 nothing is found": nothing,
 		"E33 the lookup fails": fails,
