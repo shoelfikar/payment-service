@@ -102,15 +102,18 @@ type provider struct {
 	find    func() ([]*providerv1.Transaction, error)
 	known   map[string][]*providerv1.Transaction // by reference, replaces find
 	finds   atomic.Int32
-	gone    atomic.Bool // SelectProvider finds nothing
-	bank    *bank       // answers about refunds
+	gone    atomic.Bool  // SelectProvider finds nothing
+	first   atomic.Int32 // the provider that SelectProvider picks, Xendit by default
+	asked   atomic.Int32 // the provider of the last search
+	bank    *bank        // answers about refunds
 }
 
 func (p *provider) SelectProvider(_ context.Context, r *providerv1.SelectProviderRequest) (*providerv1.SelectProviderResponse, error) {
-	if p.gone.Load() || slices.Contains(r.GetExclude(), commonv1.Provider_PROVIDER_XENDIT) {
+	first := cmp.Or(commonv1.Provider(p.first.Load()), commonv1.Provider_PROVIDER_XENDIT)
+	if p.gone.Load() || slices.Contains(r.GetExclude(), first) {
 		return nil, status.Error(codes.Unavailable, "none")
 	}
-	return &providerv1.SelectProviderResponse{Provider: commonv1.Provider_PROVIDER_XENDIT}, nil
+	return &providerv1.SelectProviderResponse{Provider: first}, nil
 }
 
 func (p *provider) CreateTransaction(ctx context.Context, r *providerv1.CreateTransactionRequest) (*providerv1.CreateTransactionResponse, error) {
@@ -125,6 +128,7 @@ func (p *provider) CreateTransaction(ctx context.Context, r *providerv1.CreateTr
 
 func (p *provider) FindTransactions(_ context.Context, r *providerv1.FindTransactionsRequest) (*providerv1.FindTransactionsResponse, error) {
 	p.finds.Add(1)
+	p.asked.Store(int32(r.GetProvider()))
 	if r.GetMethod() != cmp.Or(p.method, commonv1.Method_METHOD_QRIS) {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
 	}
