@@ -201,6 +201,158 @@ func TestLostWallet(t *testing.T) {
 	}
 }
 
+// A search at Midtrans finds a payment by QRIS without its code.
+func TestLostCode(t *testing.T) {
+	k := lookupTest{testDB(t)}
+	const qris, wallet = commonv1.Method_METHOD_QRIS, commonv1.Method_METHOD_DANA
+	const midtrans, doku = commonv1.Provider_PROVIDER_MIDTRANS, commonv1.Provider_PROVIDER_DOKU
+	ambiguous := outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS)
+	found := func(s txStatus) findFunc {
+		return func() ([]*providerv1.Transaction, error) {
+			return []*providerv1.Transaction{transaction("pr-1", s, 10_000)}, nil
+		}
+	}
+	answers := func(id, code string) createFunc {
+		return func(context.Context) (*providerv1.CreateTransactionResponse, error) {
+			tx := transaction(id, isPending, 10_000)
+			tx.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: code}}
+			return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: tx}, nil
+		}
+	}
+	start := func(t *testing.T, name string, by commonv1.Provider, m commonv1.Method, creates ...createFunc) (*service, *provider, string) {
+		t.Helper()
+		s, p := k.setup(t, append([]createFunc{ambiguous}, creates...)...)
+		p.method, p.find = m, k.nothing
+		p.first.Store(int32(by))
+		r := request("code-" + name)
+		r.Method = m
+		res, err := s.CreatePayment(t.Context(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, p, res.GetPayment().GetId()
+	}
+
+	t.Run("E35 the same create returns the code", func(t *testing.T) {
+		s, p, id := start(t, "again", midtrans, qris, func(ctx context.Context) (*providerv1.CreateTransactionResponse, error) {
+			// Without this, a process that dies here would send it once more.
+			var stored bool
+			if err := k.pool.QueryRow(ctx, `SELECT resent_at IS NOT NULL FROM attempts WHERE provider_transaction_id = 'pr-1' ORDER BY created_at DESC LIMIT 1`).Scan(&stored); err != nil || !stored {
+				t.Errorf("stored before the request: %v, %v", stored, err)
+			}
+			return answers("pr-1", "same")(ctx)
+		})
+		first := p.sent.Load()
+		p.find = found(isPending)
+		k.advance(t, id, time.Second)
+		k.due(t, s)
+		k.check(t, id, "OPEN", "PENDING+")
+		again := p.sent.Load()
+		if again == first || again.GetReferenceId() != first.GetReferenceId() || again.GetProviderKey() != first.GetProviderKey() || again.GetProvider() != midtrans {
+			t.Errorf("sent %v, then %v", first, again)
+		}
+		for range 3 {
+			k.advance(t, id, time.Minute)
+			k.due(t, s)
+		}
+		k.check(t, id, "OPEN", "PENDING+")
+		if n := p.creates.Load(); n != 2 {
+			t.Errorf("%d creates", n)
+		}
+	})
+
+	for name, c := range map[string]struct {
+		by     commonv1.Provider
+		method commonv1.Method
+		wait   time.Duration
+		second createFunc
+		resent bool
+	}{
+		"E36 the answer is unclear":     {midtrans, qris, time.Second, ambiguous, true},
+		"E36 it is refused":             {midtrans, qris, time.Second, outcome(providerv1.Outcome_OUTCOME_REJECTED), true},
+		"E36 it is never sent":          {midtrans, qris, time.Second, outcome(providerv1.Outcome_OUTCOME_NOT_SENT), true},
+		"E36 it makes another payment":  {midtrans, qris, time.Second, answers("pr-2", "other"), true},
+		"E36 the key is 5 minutes old":  {midtrans, qris, 5 * time.Minute, nil, false},
+		"the link of a wallet at DOKU":  {doku, wallet, time.Second, nil, false},
+		"another provider without code": {commonv1.Provider_PROVIDER_XENDIT, qris, time.Second, nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			creates := []createFunc{answers("pr-3", "new")}
+			if c.resent {
+				creates = append([]createFunc{c.second}, creates...)
+			}
+			s, p, id := start(t, name, c.by, c.method, creates...)
+			first := p.sent.Load()
+			p.find = found(isPending)
+			k.advance(t, id, c.wait)
+			k.due(t, s)
+			k.check(t, id, "OPEN", "PENDING", "PENDING+")
+			if n := int(p.creates.Load()); n != 1+len(creates) {
+				t.Errorf("%d creates", n)
+			}
+			if last := p.sent.Load(); last.GetReferenceId() == first.GetReferenceId() || last.GetProviderKey() == first.GetProviderKey() {
+				t.Error("the new attempt has the reference or the key of the old one")
+			}
+			// The old one can still get paid.
+			p.find = found(isPaid)
+			k.advance(t, id, 2*time.Minute)
+			k.due(t, s)
+			if got := k.attempts(t, id)[0]; got != "PAID" {
+				t.Errorf("the old attempt is %s", got)
+			}
+		})
+	}
+
+	t.Run("a process that died does not send it again", func(t *testing.T) {
+		s, p, id := start(t, "died", midtrans, qris, answers("pr-3", "new"))
+		p.find = found(isPending)
+		if _, err := k.pool.Exec(t.Context(), `UPDATE attempts SET resent_at = now() WHERE payment_id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+		k.advance(t, id, time.Second)
+		k.due(t, s)
+		k.check(t, id, "OPEN", "PENDING", "PENDING+")
+		if n := p.creates.Load(); n != 2 {
+			t.Errorf("%d creates", n)
+		}
+	})
+
+	t.Run("a process that died before it", func(t *testing.T) {
+		s, p, id := start(t, "before", midtrans, qris, answers("pr-1", "same"))
+		p.find = found(isPending)
+		if _, err := k.pool.Exec(t.Context(), `UPDATE attempts SET status = 'PENDING', provider_transaction_id = 'pr-1' WHERE payment_id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+		k.advance(t, id, time.Minute)
+		k.due(t, s)
+		k.check(t, id, "OPEN", "PENDING+")
+	})
+
+	t.Run("a search that finds the money sends nothing", func(t *testing.T) {
+		s, p, id := start(t, "paid", midtrans, qris, answers("pr-1", "same"))
+		p.find = found(isPaid)
+		k.advance(t, id, time.Second)
+		k.due(t, s)
+		k.check(t, id, "PAID", "PAID")
+		if n := p.creates.Load(); n != 1 {
+			t.Errorf("%d creates", n)
+		}
+	})
+
+	t.Run("a newer attempt has a code", func(t *testing.T) {
+		s, p, id := start(t, "newer", midtrans, qris, answers("pr-3", "new"))
+		k.advance(t, id, 11*time.Second)
+		k.due(t, s)
+		p.find = found(isPending)
+		k.advance(t, id, time.Minute)
+		k.due(t, s)
+		k.check(t, id, "OPEN", "PENDING", "PENDING+")
+		if n := p.creates.Load(); n != 2 {
+			t.Errorf("%d creates", n)
+		}
+	})
+}
+
 func TestOVOLock(t *testing.T) {
 	const phone = "+6281234567890"
 	k := lookupTest{testDB(t)}

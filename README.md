@@ -14,7 +14,7 @@ Event webhook hanya menunjuk percobaan yang perlu diperiksa. Status dan jumlahny
 
 `DATABASE_URL` harus menunjuk ke database `payment_payment` dengan user bernama sama. Saat mulai, service menjalankan berkas baru di `migrations/`. Database dan user-nya dibuat oleh `make databases` di payment-platform.
 
-Jika respons create hilang, percobaan dicari lewat `reference_id` pada detik ke-1, 2, 4, 8, dan 10. Kode yang ditemukan dipakai tanpa create kedua. Jika tidak ditemukan atau pencariannya error, service membuat percobaan baru, dan percobaan lama tetap dicari karena masih bisa dibayar.
+Jika respons create hilang, percobaan dicari lewat `reference_id` pada detik ke-1, 2, 4, 8, dan 10. Kode yang ditemukan dipakai tanpa create kedua. Pencarian QRIS di Midtrans tidak memuat kodenya, jadi create yang sama dikirim ulang satu kali dengan kunci yang sama selama umurnya di bawah 5 menit. Jika kodenya tetap tidak didapat, service membuat percobaan baru. Jika tidak ditemukan atau pencariannya error, service membuat percobaan baru, dan percobaan lama tetap dicari karena masih bisa dibayar.
 
 Percobaan yang belum dibayar atau hasilnya belum diketahui diperiksa ke provider setiap menit sampai kedaluwarsa, setiap jam sampai 24 jam sesudahnya, lalu setiap hari. Karena itu webhook yang hilang tidak menghilangkan pembayaran. Pembayaran menjadi `EXPIRED` setelah waktunya habis dan tidak ada lagi percobaan yang ditunggu. Uang yang datang sesudahnya tetap melunasinya.
 

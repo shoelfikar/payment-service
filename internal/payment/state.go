@@ -75,6 +75,7 @@ type Attempt struct {
 	Instruction              *commonv1.Instruction
 	CreatedAt, ExpiresAt     time.Time
 	UnknownAt                *time.Time // when it became Unknown
+	ResentAt                 *time.Time // when its create was sent again
 	NextLookup               *time.Time
 	// HandledOutside is true if an admin ended the review of this money without a
 	// refund.
@@ -107,11 +108,14 @@ type Rules struct {
 	// ReplaceAfter is how long a result may stay unknown before the customer
 	// gets another attempt.
 	ReplaceAfter time.Duration
+	// ResendWithin is how long after the first create Midtrans still knows its
+	// key. After that, the same create is refused.
+	ResendWithin time.Duration
 }
 
 // DefaultRules has starting values. Only the first and last come from the PRD
 // as they are. The OVO lock is 15 minutes and a margin.
-var DefaultRules = Rules{PaymentTTL: 24 * time.Hour, OVOLock: 17 * time.Minute, MaxAttempts: 5, Grace: 24 * time.Hour, SendTimeout: 30 * time.Second, ReplaceAfter: 10 * time.Second}
+var DefaultRules = Rules{PaymentTTL: 24 * time.Hour, OVOLock: 17 * time.Minute, MaxAttempts: 5, Grace: 24 * time.Hour, SendTimeout: 30 * time.Second, ReplaceAfter: 10 * time.Second, ResendWithin: 5 * time.Minute}
 
 // moves lists the statuses that can follow a status. Paid is not in it, because
 // it can follow all of them: money that arrives is never refused.

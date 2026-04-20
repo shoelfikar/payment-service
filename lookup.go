@@ -124,10 +124,41 @@ func (s *service) lookup(ctx context.Context, l *payment.Lookup) error {
 	if err := s.lookupOne(telemetry.With(ctx, "attempt_id", l.AttemptID), l); err != nil {
 		return err
 	}
-	if l.Status == payment.Pending {
-		return nil // the customer has a code
+	if l.HasCode {
+		return nil
+	}
+	if done, err := s.resend(ctx, l.PaymentID); done || err != nil {
+		return err
 	}
 	return s.replace(ctx, l.PaymentID)
+}
+
+// resend gets the code of a payment that a search found without it. It returns
+// false if the customer still needs another attempt.
+func (s *service) resend(ctx context.Context, paymentID string) (bool, error) {
+	var p *payment.Payment
+	var a *payment.Attempt
+	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
+		p, a, err = s.rules.Resend(ctx, tx, paymentID)
+		return err
+	}); err != nil || a == nil {
+		return false, err
+	}
+	// A shutdown must not cut off the result. This ends before the next lookup of
+	// the attempt, which would replace it.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerTimeout+storeTimeout)
+	defer cancel()
+	ctx = telemetry.With(ctx, "attempt_id", a.ID)
+	result := s.send(ctx, p, a, "")
+	if result.TransactionID == "" || result.TransactionID != a.TransactionID {
+		slog.WarnContext(ctx, "the code of a found payment is lost", "answer", result.Status, "other_payment", result.TransactionID != "")
+		return false, nil
+	}
+	slog.InfoContext(ctx, "sent the create again to get the code")
+	return true, pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		_, err := s.rules.Record(ctx, tx, a.ReferenceID, result)
+		return err
+	})
 }
 
 // lookupOne stores what the provider knows about one attempt.
@@ -182,7 +213,7 @@ func (s *service) find(ctx context.Context, provider, method, referenceID, trans
 	return answers, nil
 }
 
-// replace gives the customer a new code if the last attempt is lost. The old
+// replace gives the customer another attempt if the last one is lost. The old
 // attempt stays, because it may still turn out to be paid.
 func (s *service) replace(ctx context.Context, paymentID string) error {
 	provider := ""
