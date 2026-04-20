@@ -138,7 +138,7 @@ func (s *service) lookupOne(ctx context.Context, l *payment.Lookup) error {
 		answers[0].Status = payment.Pending
 	}
 	if l.Status != payment.Sending {
-		found, err := s.find(ctx, l.Provider, l.Method, l.ReferenceID)
+		found, err := s.find(ctx, l.Provider, l.Method, l.ReferenceID, "")
 		switch {
 		case err != nil:
 			slog.WarnContext(ctx, "the provider gave no answer to a lookup", "err", err)
@@ -165,11 +165,12 @@ func (s *service) lookupOne(ctx context.Context, l *payment.Lookup) error {
 
 // find returns what the provider knows about a reference. An empty result means
 // that the provider does not know it.
-func (s *service) find(ctx context.Context, provider, method, referenceID string) ([]payment.Answer, error) {
+func (s *service) find(ctx context.Context, provider, method, referenceID, transactionID string) ([]payment.Answer, error) {
 	ctx, cancel := context.WithTimeout(ctx, findTimeout)
 	defer cancel()
 	res, err := s.provider.FindTransactions(ctx, &providerv1.FindTransactionsRequest{
 		Provider: commonv1.Provider(commonv1.Provider_value["PROVIDER_"+provider]), Method: commonv1.Method(commonv1.Method_value["METHOD_"+method]), ReferenceId: referenceID,
+		ProviderTransactionId: transactionID,
 	})
 	if err != nil {
 		return nil, err

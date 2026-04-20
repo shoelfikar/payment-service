@@ -47,7 +47,7 @@ func (s *service) providerEvent(ctx context.Context, e events.Event) (func(pgx.T
 	// Providers do not send our trace back.
 	ctx, span := inPaymentTrace(ctx, "check webhook", traceparent)
 	defer span.End()
-	answers, err := s.find(ctx, provider, method, in.GetReferenceId())
+	answers, err := s.find(ctx, provider, method, in.GetReferenceId(), in.GetProviderTransactionId())
 	if err != nil {
 		return nil, err
 	}

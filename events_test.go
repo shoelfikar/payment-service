@@ -144,6 +144,27 @@ func TestProviderEvents(t *testing.T) {
 		check(t, id, "PAID", "PAID", 1, 0)
 	})
 
+	// Midtrans only finds the first payment by its reference.
+	t.Run("E37 the webhook names another payment of the reference", func(t *testing.T) {
+		first, second := transaction("mt-1", isPaid, 10_000), transaction("mt-2", isPaid, 10_000)
+		p := &provider{create: confirmed}
+		s := &service{db: pool, rules: payment.DefaultRules, provider: client{p}}
+		id, reference := order(t, s, "names")
+		for _, c := range []struct {
+			transaction string
+			found       []*providerv1.Transaction
+		}{{"mt-1", []*providerv1.Transaction{first}}, {"mt-2", []*providerv1.Transaction{first, second}}} {
+			p.find = finds(c.found...)
+			if err := receive(t.Context(), s, event(reference, func(w *providerv1.WebhookReceived) { w.ProviderTransactionId = c.transaction })); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.wanted.Load(); got != c.transaction {
+				t.Errorf("searched for %q, want %q", got, c.transaction)
+			}
+		}
+		check(t, id, "PAID", "PAID", 1, 1)
+	})
+
 	t.Run("a webhook solves an unknown attempt", func(t *testing.T) {
 		p := &provider{create: outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS), find: finds(transaction("pr-1", isPaid, 10_000))}
 		s := &service{db: pool, rules: payment.DefaultRules, provider: client{p}}

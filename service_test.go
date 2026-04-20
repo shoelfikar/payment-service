@@ -105,6 +105,7 @@ type provider struct {
 	gone    atomic.Bool  // SelectProvider finds nothing
 	first   atomic.Int32 // the provider that SelectProvider picks, Xendit by default
 	asked   atomic.Int32 // the provider of the last search
+	wanted  atomic.Value // the transaction ID of the last search
 	bank    *bank        // answers about refunds
 }
 
@@ -129,6 +130,7 @@ func (p *provider) CreateTransaction(ctx context.Context, r *providerv1.CreateTr
 func (p *provider) FindTransactions(_ context.Context, r *providerv1.FindTransactionsRequest) (*providerv1.FindTransactionsResponse, error) {
 	p.finds.Add(1)
 	p.asked.Store(int32(r.GetProvider()))
+	p.wanted.Store(r.GetProviderTransactionId())
 	if r.GetMethod() != cmp.Or(p.method, commonv1.Method_METHOD_QRIS) {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
 	}
