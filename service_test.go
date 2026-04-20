@@ -99,6 +99,7 @@ type provider struct {
 	creates atomic.Int32
 	returns atomic.Value // the return address of the last create
 	phone   atomic.Value // the phone of the last create
+	sent    atomic.Pointer[providerv1.CreateTransactionRequest]
 	find    func() ([]*providerv1.Transaction, error)
 	known   map[string][]*providerv1.Transaction // by reference, replaces find
 	finds   atomic.Int32
@@ -121,6 +122,7 @@ func (p *provider) CreateTransaction(ctx context.Context, r *providerv1.CreateTr
 	p.creates.Add(1)
 	p.returns.Store(r.GetReturnUrl())
 	p.phone.Store(r.GetCustomerPhone())
+	p.sent.Store(r)
 	if r.GetReferenceId() == "" || r.GetProviderKey() == "" || r.GetAmountIdr() != 10_000 || r.GetMethod() != cmp.Or(p.method, commonv1.Method_METHOD_QRIS) || time.Until(r.GetExpiresAt().AsTime()) < 23*time.Hour {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
 	}

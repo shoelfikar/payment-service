@@ -303,7 +303,7 @@ func readAttempts(ctx context.Context, tx pgx.Tx, payments ...*Payment) error {
 	for _, p := range payments {
 		byID[p.ID] = p
 	}
-	rows, err := tx.Query(ctx, `SELECT payment_id, id, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, instruction, created_at, expires_at, unknown_at, next_lookup_at, paid_idr,
+	rows, err := tx.Query(ctx, `SELECT payment_id, id, method, provider, reference_id, provider_key, status, not_created_reason, provider_transaction_id, instruction, created_at, expires_at, unknown_at, resent_at, next_lookup_at, paid_idr,
 			EXISTS (SELECT FROM review_items r WHERE attempt_id = attempts.id AND r.note <> '' AND r.provider_transaction_id IN (attempts.provider_transaction_id, attempts.reference_id))
 		FROM attempts WHERE payment_id = ANY($1) ORDER BY number`, slices.Collect(maps.Keys(byID)))
 	if err != nil {
@@ -314,7 +314,7 @@ func readAttempts(ctx context.Context, tx pgx.Tx, payments ...*Payment) error {
 		a := &Attempt{}
 		var paymentID string
 		var instruction []byte
-		if err := rows.Scan(&paymentID, &a.ID, &a.Method, &a.Provider, &a.ReferenceID, &a.ProviderKey, &a.Status, &a.Reason, &a.TransactionID, &instruction, &a.CreatedAt, &a.ExpiresAt, &a.UnknownAt, &a.NextLookup, &a.PaidIDR, &a.HandledOutside); err != nil {
+		if err := rows.Scan(&paymentID, &a.ID, &a.Method, &a.Provider, &a.ReferenceID, &a.ProviderKey, &a.Status, &a.Reason, &a.TransactionID, &instruction, &a.CreatedAt, &a.ExpiresAt, &a.UnknownAt, &a.ResentAt, &a.NextLookup, &a.PaidIDR, &a.HandledOutside); err != nil {
 			return err
 		}
 		if instruction != nil {
