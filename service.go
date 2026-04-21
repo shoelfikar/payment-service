@@ -201,6 +201,9 @@ func (s *service) explain(ctx context.Context, merchantID, orderReference string
 	if e, ok := errors.AsType[payment.TooLargeError](err); ok {
 		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_REFUND_TOO_LARGE, err.Error(), "refundable_idr", strconv.FormatInt(e.LeftIDR, 10))
 	}
+	if e, ok := errors.AsType[payment.FullRefundOnlyError](err); ok {
+		return refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_FULL_REFUND_ONLY, err.Error(), "refundable_idr", strconv.FormatInt(e.LeftIDR, 10))
+	}
 	slog.ErrorContext(ctx, "database error", "err", err)
 	// Postgres answered, and it is not shutting down or out of connections.
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && !strings.HasPrefix(pg.Code, "57") && !strings.HasPrefix(pg.Code, "53") {

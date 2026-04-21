@@ -61,7 +61,7 @@ func (b *bank) find(r *providerv1.FindRefundsRequest) (*providerv1.FindRefundsRe
 	if m := r.GetMethod(); m == commonv1.Method_METHOD_VA {
 		return nil, status.Error(codes.FailedPrecondition, "no refunds")
 	}
-	if r.GetProvider() != commonv1.Provider_PROVIDER_XENDIT || r.GetReferenceId() == "" || !strings.HasPrefix(r.GetProviderTransactionId(), "pr-") {
+	if r.GetProvider() == commonv1.Provider_PROVIDER_UNSPECIFIED || r.GetReferenceId() == "" || !strings.HasPrefix(r.GetProviderTransactionId(), "pr-") {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
 	}
 	if b.down != nil {
@@ -465,6 +465,26 @@ func TestRefunds(t *testing.T) {
 		if b.sent != 0 || keys(t, id) != 0 {
 			t.Error("stored or sent")
 		}
+	})
+
+	t.Run("a method that is only refunded in full", func(t *testing.T) {
+		s, b, id := paid(t, "in-full", 10_000)
+		b.status = refundSucceeded
+		if _, err := k.pool.Exec(t.Context(), `UPDATE attempts SET method = 'SHOPEEPAY', provider = 'MIDTRANS' WHERE payment_id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+		_, err := s.CreateRefund(t.Context(), ask(id, "part", 9999))
+		wantRefused(t, err, codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_FULL_REFUND_ONLY)
+		if left := metadata(err)["refundable_idr"]; left != "10000" || b.sent != 0 || keys(t, id) != 0 {
+			t.Errorf("stored or sent, and %s left", left)
+		}
+		_, err = s.CreateRefund(t.Context(), ask(id, "more", 10_001))
+		wantRefused(t, err, codes.FailedPrecondition, tooLarge)
+		if _, err := s.CreateRefund(t.Context(), ask(id, "all", 10_000)); err != nil || b.returned() != 10_000 {
+			t.Errorf("got %v", err)
+		}
+		_, err = s.CreateRefund(t.Context(), ask(id, "again", 1))
+		wantRefused(t, err, codes.FailedPrecondition, tooLarge)
 	})
 
 	t.Run("the limit is what came in, not what was asked", func(t *testing.T) {
