@@ -12,7 +12,7 @@ import (
 func TestRandomRefunds(t *testing.T) {
 	statuses := []RefundStatus{RefundUnknown, RefundPending, RefundNeedsReview, RefundSucceeded, RefundFailed}
 	rapid.Check(t, func(t *rapid.T) {
-		p := &Payment{Attempts: []*Attempt{{ID: "a", Status: Paid, PaidIDR: 10}, {ID: "b", Status: Paid, PaidIDR: 5}, {ID: "c", Status: Failed}}}
+		p := &Payment{Attempts: []*Attempt{{ID: "a", Provider: "XENDIT", Method: "QRIS", Status: Paid, PaidIDR: 10}, {ID: "b", Provider: "MIDTRANS", Method: "SHOPEEPAY", Status: Paid, PaidIDR: 5}, {ID: "c", Status: Failed}}}
 		held := func(attempt string) (sum int64, active int) {
 			for _, f := range p.Refunds {
 				if f.AttemptID == attempt && f.Status != RefundFailed {
@@ -35,6 +35,12 @@ func TestRandomRefunds(t *testing.T) {
 				}
 				if err == nil && (active > 0 || before+f.AmountIDR > map[string]int64{"a": 10, "b": 5}[f.AttemptID]) {
 					t.Fatalf("allowed %d with %d held and %d active", f.AmountIDR, before, active)
+				}
+				if err == nil && f.AttemptID == "b" && f.AmountIDR != 5 {
+					t.Fatalf("allowed %d where only everything goes back", f.AmountIDR)
+				}
+				if err != nil && f.AttemptID == "b" && before == 0 && f.AmountIDR == 5 {
+					t.Fatalf("refused everything: %v", err)
 				}
 				if err != nil && active == 0 && !lied && f.AttemptID == "a" && before+f.AmountIDR <= 10 {
 					t.Fatalf("refused %d with %d held: %v", f.AmountIDR, before, err)

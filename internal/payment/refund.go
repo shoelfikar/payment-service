@@ -18,7 +18,9 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
+	"github.com/shoelfikar/payment-shared/kit/support"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
 )
 
@@ -68,6 +70,13 @@ var (
 type TooLargeError struct{ LeftIDR int64 }
 
 func (e TooLargeError) Error() string { return fmt.Sprintf("only %d can be refunded", e.LeftIDR) }
+
+// FullRefundOnlyError means that the provider only returns the whole amount.
+type FullRefundOnlyError struct{ LeftIDR int64 }
+
+func (e FullRefundOnlyError) Error() string {
+	return fmt.Sprintf("only the whole amount of %d can be refunded", e.LeftIDR)
+}
 
 // Refund gives back money of one paid attempt.
 type Refund struct {
@@ -144,6 +153,9 @@ func (p *Payment) startRefund(f *Refund, now time.Time, sendTimeout time.Duratio
 		return ErrRefundInProgress
 	case f.AmountIDR > left:
 		return TooLargeError{left}
+	case f.AmountIDR < left && !support.PartialRefunds(
+		commonv1.Provider(commonv1.Provider_value["PROVIDER_"+a.Provider]), commonv1.Method(commonv1.Method_value["METHOD_"+a.Method])):
+		return FullRefundOnlyError{left}
 	}
 	f.Status, f.CreatedAt = RefundSending, now
 	f.NextLookup = new(now.Add(sendTimeout))
@@ -281,7 +293,8 @@ func (r Rules) recordRefunds(ctx context.Context, tx pgx.Tx, paymentID, listed s
 		i := slices.IndexFunc(p.Refunds, func(f *Refund) bool { return f.ReferenceID == ans.ReferenceID })
 		if i < 0 {
 			// shortcut: a refund that somebody made at the provider does not lower our
-			// limit. Xendit refuses what is too much. Count it before DOKU, which does not.
+			// limit. Xendit and Midtrans refuse what is too much. Count it before DOKU,
+			// which does not.
 			slog.WarnContext(ctx, "the provider has a refund that is not ours", "provider_refund_id", ans.ProviderRefundID)
 			continue
 		}
