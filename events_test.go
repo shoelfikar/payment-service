@@ -90,6 +90,8 @@ func TestProviderEvents(t *testing.T) {
 		"paid":                          {[]*providerv1.Transaction{transaction("pr-1", isPaid, 10_000)}, "PAID", "PAID", 1, 0},
 		"E49 not paid at the provider":  {[]*providerv1.Transaction{transaction("pr-1", isPending, 10_000)}, "OPEN", "PENDING", 0, 0},
 		"expired":                       {[]*providerv1.Transaction{transaction("pr-1", isExpired, 10_000)}, "OPEN", "EXPIRED", 0, 0},
+		"E38 and E96 unknown status":    {[]*providerv1.Transaction{transaction("pr-1", isUnknown, 10_000)}, "OPEN", "PENDING", 0, 0},
+		"E96 only one is unknown":       {[]*providerv1.Transaction{transaction("pr-0", isUnknown, 10_000), transaction("pr-1", isPaid, 10_000)}, "PAID", "PAID", 1, 0},
 		"failed":                        {[]*providerv1.Transaction{transaction("pr-1", isFailed, 10_000)}, "OPEN", "FAILED", 0, 0},
 		"E63 another amount":            {[]*providerv1.Transaction{transaction("wa-1", isPaid, 9_000)}, "OPEN", "PAID", 0, 1},
 		"paid twice at the provider":    {[]*providerv1.Transaction{transaction("two-1", isPaid, 10_000), transaction("two-2", isPaid, 10_000)}, "PAID", "PAID", 1, 1},
@@ -198,7 +200,6 @@ func TestProviderEvents(t *testing.T) {
 		}
 		for name, find := range map[string]func() ([]*providerv1.Transaction, error){
 			"an empty answer":        finds(),
-			"an unknown status":      finds(transaction("pr-1", isUnknown, 10_000)),
 			"E50 the provider fails": func() ([]*providerv1.Transaction, error) { return nil, status.Error(codes.Aborted, "xendit is down") },
 		} {
 			p.find = find

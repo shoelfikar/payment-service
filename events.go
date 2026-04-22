@@ -48,6 +48,12 @@ func (s *service) providerEvent(ctx context.Context, e events.Event) (func(pgx.T
 	ctx, span := inPaymentTrace(ctx, "check webhook", traceparent)
 	defer span.End()
 	answers, err := s.find(ctx, provider, method, in.GetReferenceId(), in.GetProviderTransactionId())
+	if errors.Is(err, errUnknownStatus) {
+		// E38: the lookups go on. Asking again now would only fill the dead letter
+		// topic, because DOKU also sends this for a payment that nobody paid (E96).
+		slog.WarnContext(ctx, "a webhook changes nothing", "err", err)
+		return func(pgx.Tx) error { return nil }, nil
+	}
 	if err != nil {
 		return nil, err
 	}
