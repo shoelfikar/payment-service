@@ -194,6 +194,8 @@ func (s *service) lookupOne(ctx context.Context, l *payment.Lookup) error {
 	})
 }
 
+var errUnknownStatus = errors.New("the provider has a status that we do not know")
+
 // find returns what the provider knows about a reference. An empty result means
 // that the provider does not know it.
 func (s *service) find(ctx context.Context, provider, method, referenceID, transactionID string) ([]payment.Answer, error) {
@@ -208,7 +210,7 @@ func (s *service) find(ctx context.Context, provider, method, referenceID, trans
 	}
 	answers := toAnswers(res.GetTransactions())
 	if len(answers) == 0 && len(res.GetTransactions()) > 0 {
-		return nil, errors.New("the provider has a status that we do not know")
+		return nil, errUnknownStatus
 	}
 	return answers, nil
 }
