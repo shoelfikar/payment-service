@@ -169,7 +169,7 @@ func (s *service) lookupOne(ctx context.Context, l *payment.Lookup) error {
 		answers[0].Status = payment.Pending
 	}
 	if l.Status != payment.Sending {
-		found, err := s.find(ctx, l.Provider, l.Method, l.ReferenceID, "")
+		found, err := s.find(ctx, l.Provider, l.Method, l.ReferenceID, l.TransactionID)
 		switch {
 		case errors.Is(err, errUnknownStatus) && l.Method == "OVO" && l.Provider == "DOKU" && time.Since(l.ExpiresAt) > s.rules.Grace:
 			// DOKU never tells more about code 68 (E55).
