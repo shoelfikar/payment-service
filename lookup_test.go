@@ -129,6 +129,41 @@ func (k lookupTest) finds(s txStatus) findFunc {
 	}
 }
 
+// A lookup searches with the transaction ID from the create, and without one
+// after an ambiguous create, which gave none.
+func TestLookupSendsTransactionID(t *testing.T) {
+	k := lookupTest{testDB(t)}
+	paid := func(tx string) func() ([]*providerv1.Transaction, error) {
+		return func() ([]*providerv1.Transaction, error) {
+			return []*providerv1.Transaction{transaction(tx, isPaid, 10_000)}, nil
+		}
+	}
+
+	t.Run("the create gave an ID", func(t *testing.T) {
+		s, p := k.setup(t, confirmed)
+		p.find = paid("pr-1")
+		id := k.order(t, s, "known-id")
+		k.advance(t, id, 2*time.Minute)
+		k.due(t, s)
+		if got := p.wanted.Load(); got != "pr-1" {
+			t.Errorf("searched for %q, want %q", got, "pr-1")
+		}
+		k.check(t, id, "PAID", "PAID+")
+	})
+
+	t.Run("the create was ambiguous", func(t *testing.T) {
+		s, p := k.setup(t, outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS))
+		p.find = paid("pr-2")
+		id := k.order(t, s, "no-id")
+		k.advance(t, id, time.Second)
+		k.due(t, s)
+		if got := p.wanted.Load(); got != "" {
+			t.Errorf("searched for %q, want none", got)
+		}
+		k.check(t, id, "PAID", "PAID")
+	})
+}
+
 // The answer with the number is lost, so only the lookup can bring it.
 func TestLostVirtualAccount(t *testing.T) {
 	k := lookupTest{testDB(t)}
