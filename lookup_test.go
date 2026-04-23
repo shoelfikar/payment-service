@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -299,6 +300,36 @@ func TestLostCode(t *testing.T) {
 			k.due(t, s)
 			if got := k.attempts(t, id)[0]; got != "PAID" {
 				t.Errorf("the old attempt is %s", got)
+			}
+		})
+	}
+
+	// The customer may have both links, for example if the answer came after we
+	// stopped waiting for it.
+	for name, order := range map[string][2]int{"the old link first": {0, 1}, "the new link first": {1, 0}} {
+		t.Run("both links of a wallet at DOKU get paid, "+name, func(t *testing.T) {
+			s, p, id := start(t, name, doku, wallet, answers("pr-new", "new"))
+			references := []string{p.sent.Load().GetReferenceId()}
+			p.known = map[string][]*providerv1.Transaction{references[0]: {transaction("pr-old", isPending, 10_000)}}
+			k.advance(t, id, time.Second)
+			k.due(t, s)
+			k.check(t, id, "OPEN", "PENDING", "PENDING+")
+			references = append(references, p.sent.Load().GetReferenceId())
+			p.known[references[1]] = []*providerv1.Transaction{transaction("pr-new", isPending, 10_000)}
+			for _, i := range order {
+				p.known[references[i]] = []*providerv1.Transaction{transaction([]string{"pr-old", "pr-new"}[i], isPaid, 10_000)}
+				k.advance(t, id, 2*time.Minute)
+				k.due(t, s)
+			}
+			k.check(t, id, "PAID", "PAID", "PAID+")
+			var events int
+			var review string
+			if err := k.pool.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM outbox WHERE key = $1),
+				(SELECT string_agg(a.number || ' ' || r.amount_idr || ' ' || r.reason, ',') FROM review_items r JOIN attempts a ON a.id = r.attempt_id WHERE a.payment_id::text = $1)`, id).Scan(&events, &review); err != nil {
+				t.Fatal(err)
+			}
+			if want := fmt.Sprintf("%d 10000 EXTRA_PAYMENT", order[1]+1); events != 1 || review != want || p.creates.Load() != 2 {
+				t.Errorf("%d events, review %q, want %q, %d creates", events, review, want, p.creates.Load())
 			}
 		})
 	}
