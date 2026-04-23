@@ -105,6 +105,7 @@ type provider struct {
 	finds   atomic.Int32
 	gone    atomic.Bool  // SelectProvider finds nothing
 	first   atomic.Int32 // the provider that SelectProvider picks, Xendit by default
+	second  atomic.Int32 // the one after it, none by default
 	asked   atomic.Int32 // the provider of the last search
 	wanted  atomic.Value // the transaction ID of the last search
 	bank    *bank        // answers about refunds
@@ -112,6 +113,9 @@ type provider struct {
 
 func (p *provider) SelectProvider(_ context.Context, r *providerv1.SelectProviderRequest) (*providerv1.SelectProviderResponse, error) {
 	first := cmp.Or(commonv1.Provider(p.first.Load()), commonv1.Provider_PROVIDER_XENDIT)
+	if second := commonv1.Provider(p.second.Load()); second != 0 && slices.Contains(r.GetExclude(), first) {
+		first = second
+	}
 	if p.gone.Load() || slices.Contains(r.GetExclude(), first) {
 		return nil, status.Error(codes.Unavailable, "none")
 	}

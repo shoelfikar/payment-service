@@ -461,10 +461,15 @@ func TestOVOLock(t *testing.T) {
 			}
 		})
 	}
-	// We never need the phone again, so it must not be stored.
+	k.hasNo(t, "81234567890")
+}
+
+// hasNo checks that a phone is not stored, because we never need it again.
+func (k lookupTest) hasNo(t *testing.T, phone string) {
+	t.Helper()
 	for _, table := range []string{"payments", "attempts", "idempotency_keys", "outbox"} {
 		var kept bool
-		if err := k.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM `+table+` r WHERE r::text LIKE '%81234567890%')`).Scan(&kept); err != nil || kept {
+		if err := k.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM `+table+` r WHERE r::text LIKE '%' || $1 || '%')`, phone).Scan(&kept); err != nil || kept {
 			t.Errorf("%s has the phone: %v, %v", table, kept, err)
 		}
 	}
