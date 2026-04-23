@@ -44,6 +44,10 @@ const (
 
 const ovo = "OVO"
 
+// Waits is true if the provider answers the create only after the customer did
+// something on the phone, or after about 70 seconds.
+func (a *Attempt) Waits() bool { return a.Method == ovo && a.Provider == "DOKU" }
+
 var (
 	ErrNotOpen         = errors.New("payment is not open")
 	ErrLocked          = errors.New("an OVO attempt locks the payment")
@@ -105,6 +109,8 @@ type Rules struct {
 	// SendTimeout is when an attempt without an answer counts as unknown. It must
 	// be longer than any call to a provider.
 	SendTimeout time.Duration
+	// WaitTimeout is the same for an attempt that waits for the customer.
+	WaitTimeout time.Duration
 	// ReplaceAfter is how long a result may stay unknown before the customer
 	// gets another attempt.
 	ReplaceAfter time.Duration
@@ -115,7 +121,7 @@ type Rules struct {
 
 // DefaultRules has starting values. Only the first and last come from the PRD
 // as they are. The OVO lock is 15 minutes and a margin.
-var DefaultRules = Rules{PaymentTTL: 24 * time.Hour, OVOLock: 17 * time.Minute, MaxAttempts: 5, Grace: 24 * time.Hour, SendTimeout: 30 * time.Second, ReplaceAfter: 10 * time.Second, ResendWithin: 5 * time.Minute}
+var DefaultRules = Rules{PaymentTTL: 24 * time.Hour, OVOLock: 17 * time.Minute, MaxAttempts: 5, Grace: 24 * time.Hour, SendTimeout: 30 * time.Second, WaitTimeout: 110 * time.Second, ReplaceAfter: 10 * time.Second, ResendWithin: 5 * time.Minute}
 
 // moves lists the statuses that can follow a status. Paid is not in it, because
 // it can follow all of them: money that arrives is never refused.
@@ -123,6 +129,13 @@ var moves = map[AttemptStatus][]AttemptStatus{
 	Sending: {Unknown, Pending, Failed, Expired, NotCreated},
 	Unknown: {Pending, Failed, Expired, NotCreated},
 	Pending: {Failed, Expired},
+}
+
+func (r Rules) sendTimeout(a *Attempt) time.Duration {
+	if a.Waits() {
+		return r.WaitTimeout
+	}
+	return r.SendTimeout
 }
 
 // start adds an attempt that is about to be sent.

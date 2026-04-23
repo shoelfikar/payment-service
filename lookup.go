@@ -171,6 +171,9 @@ func (s *service) lookupOne(ctx context.Context, l *payment.Lookup) error {
 	if l.Status != payment.Sending {
 		found, err := s.find(ctx, l.Provider, l.Method, l.ReferenceID, "")
 		switch {
+		case errors.Is(err, errUnknownStatus) && l.Method == "OVO" && l.Provider == "DOKU" && time.Since(l.ExpiresAt) > s.rules.Grace:
+			// DOKU never tells more about code 68 (E55).
+			answers[0].Status = payment.Expired
 		case err != nil:
 			slog.WarnContext(ctx, "the provider gave no answer to a lookup", "err", err)
 		case len(found) == 0:

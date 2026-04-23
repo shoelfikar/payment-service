@@ -14,6 +14,7 @@ import (
 type Lookup struct {
 	PaymentID, AttemptID, ReferenceID, Provider, Method string
 	Status                                              AttemptStatus
+	ExpiresAt                                           time.Time
 	// Traceparent is the trace that made the payment.
 	Traceparent string
 	// HasCode is true if the customer can already pay. OVO shows the payment on
@@ -32,9 +33,9 @@ func ClaimLookup(ctx context.Context, db *pgxpool.Pool) (*Lookup, error) {
 	l := &Lookup{}
 	err := db.QueryRow(ctx, `UPDATE attempts SET next_lookup_at = clock_timestamp() + interval '1 minute'
 		WHERE id = (SELECT id FROM attempts WHERE next_lookup_at <= clock_timestamp() ORDER BY status = 'PENDING', next_lookup_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-		RETURNING payment_id, id, reference_id, provider, method, status, (SELECT traceparent FROM payments WHERE id = payment_id),
+		RETURNING payment_id, id, reference_id, provider, method, status, expires_at, (SELECT traceparent FROM payments WHERE id = payment_id),
 			status = 'PENDING' AND (instruction IS NOT NULL OR method = 'OVO'), created_at > clock_timestamp() - interval '10 minutes'`).
-		Scan(&l.PaymentID, &l.AttemptID, &l.ReferenceID, &l.Provider, &l.Method, &l.Status, &l.Traceparent, &l.HasCode, &l.Waiting)
+		Scan(&l.PaymentID, &l.AttemptID, &l.ReferenceID, &l.Provider, &l.Method, &l.Status, &l.ExpiresAt, &l.Traceparent, &l.HasCode, &l.Waiting)
 	l.Waiting = l.Waiting && !l.HasCode
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -47,7 +48,7 @@ func (r Rules) nextLookup(a *Attempt, now time.Time) *time.Time {
 	switch a.Status {
 	case Sending:
 		// By then the process that sent it is gone.
-		return new(a.CreatedAt.Add(r.SendTimeout))
+		return new(a.CreatedAt.Add(r.sendTimeout(a)))
 	case Unknown:
 		// The customer is waiting, so the first lookups come fast.
 		for d := time.Second; d < r.ReplaceAfter; d *= 2 {

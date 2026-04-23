@@ -28,7 +28,10 @@ import (
 // Xendit, and shorter than Rules.SendTimeout.
 const (
 	providerTimeout = 25 * time.Second
-	storeTimeout    = 5 * time.Second
+	// waitTimeout is the same for a provider that waits for the customer, where
+	// provider-service waits 90 seconds.
+	waitTimeout  = 95 * time.Second
+	storeTimeout = 5 * time.Second
 	// findTimeout is longer than the 5 seconds that provider-service waits for a
 	// search.
 	findTimeout = 10 * time.Second
@@ -44,15 +47,19 @@ type service struct {
 }
 
 func (s *service) CreatePayment(ctx context.Context, r *paymentv1.CreatePaymentRequest) (*paymentv1.CreatePaymentResponse, error) {
+	return s.create(ctx, r, nil)
+}
+
+// create makes an attempt at the first provider that is not in failed.
+func (s *service) create(ctx context.Context, r *paymentv1.CreatePaymentRequest, failed []commonv1.Provider) (*paymentv1.CreatePaymentResponse, error) {
 	key := payment.Key{MerchantID: r.GetMerchantId(), Key: r.GetIdempotencyKey(), Hash: r.GetRequestHash()}
 	n := payment.New{
 		OrderReference: r.GetOrderReference(), AmountIDR: r.GetAmountIdr(),
 		Attempt: payment.NewAttempt{Method: strings.TrimPrefix(r.GetMethod().String(), "METHOD_")},
 	}
-	var failed []commonv1.Provider
+	var answer *paymentv1.CreatePaymentResponse
+	var p *payment.Payment
 	for {
-		var answer *paymentv1.CreatePaymentResponse
-		var p *payment.Payment
 		err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
 			answer, p, err = s.rules.Begin(ctx, tx, key, n)
 			return err
@@ -67,34 +74,57 @@ func (s *service) CreatePayment(ctx context.Context, r *paymentv1.CreatePaymentR
 		if err != nil {
 			return nil, s.explain(ctx, key.MerchantID, n.OrderReference, err)
 		}
-		if answer != nil {
-			return answer, nil
-		}
-
-		a := p.Attempts[len(p.Attempts)-1]
-		// The merchant may hang up now, but the attempt must still get its result.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerTimeout+storeTimeout)
-		defer cancel()
-		ctx = telemetry.With(telemetry.With(ctx, "payment_id", p.ID), "attempt_id", a.ID)
-		result := s.send(ctx, p, a, r.GetCustomerPhone())
-		if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
-			answer, err = s.rules.Finish(ctx, tx, key, a.ReferenceID, result)
-			return err
-		}); err != nil {
-			return nil, s.explain(ctx, key.MerchantID, n.OrderReference, err)
-		}
-		if answer != nil {
-			return answer, nil
-		}
-		failed = append(failed, commonv1.Provider(commonv1.Provider_value["PROVIDER_"+a.Provider]))
-		n.Attempt.Provider = ""
+		break
 	}
+	switch {
+	case p == nil:
+		return answer, nil
+	case answer != nil:
+		// The phone is only in memory, so a shutdown ends this. Then a lookup gets
+		// the result.
+		go func() {
+			if _, err := s.finish(context.WithoutCancel(ctx), r, key, p, failed); err != nil {
+				slog.WarnContext(ctx, "a create in the background failed", "payment_id", p.ID, "err", err)
+			}
+		}()
+		return answer, nil
+	}
+	return s.finish(ctx, r, key, p, failed)
+}
+
+// finish sends the newest attempt of p. If it did not leave us, the next
+// provider gets one.
+func (s *service) finish(ctx context.Context, r *paymentv1.CreatePaymentRequest, key payment.Key, p *payment.Payment, failed []commonv1.Provider) (answer *paymentv1.CreatePaymentResponse, err error) {
+	a := p.Attempts[len(p.Attempts)-1]
+	// The merchant may hang up now, but the attempt must still get its result.
+	sending, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout(a)+storeTimeout)
+	defer cancel()
+	sending = telemetry.With(telemetry.With(sending, "payment_id", p.ID), "attempt_id", a.ID)
+	result := s.send(sending, p, a, r.GetCustomerPhone())
+	if err := pgx.BeginFunc(sending, s.db, func(tx pgx.Tx) (err error) {
+		answer, err = s.rules.Finish(sending, tx, key, a.ReferenceID, result)
+		return err
+	}); err != nil {
+		return nil, s.explain(sending, key.MerchantID, p.OrderReference, err)
+	}
+	if answer != nil {
+		return answer, nil
+	}
+	return s.create(ctx, r, append(failed, commonv1.Provider(commonv1.Provider_value["PROVIDER_"+a.Provider])))
+}
+
+// timeout is how long a create may take.
+func timeout(a *payment.Attempt) time.Duration {
+	if a.Waits() {
+		return waitTimeout
+	}
+	return providerTimeout
 }
 
 // send calls the provider once. Only a clear answer ends the attempt. The phone
 // is for OVO, and we never store it.
 func (s *service) send(ctx context.Context, p *payment.Payment, a *payment.Attempt, phone string) payment.Answer {
-	ctx, cancel := context.WithTimeout(ctx, providerTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout(a))
 	defer cancel()
 	res, err := s.provider.CreateTransaction(ctx, &providerv1.CreateTransactionRequest{
 		Provider:    commonv1.Provider(commonv1.Provider_value["PROVIDER_"+a.Provider]),
