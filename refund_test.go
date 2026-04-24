@@ -53,6 +53,7 @@ type bank struct {
 	down   error // of the list
 	delay  time.Duration
 	sent   int
+	key    string // of the last create
 }
 
 func (b *bank) find(r *providerv1.FindRefundsRequest) (*providerv1.FindRefundsResponse, error) {
@@ -82,6 +83,7 @@ func (b *bank) create(r *providerv1.CreateRefundRequest) (*providerv1.CreateRefu
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.sent++
+	b.key = r.GetProviderKey()
 	if r.GetProviderPaymentId() != "py-1" || r.GetReferenceId() == "" || r.GetProviderKey() == "" || r.GetAmountIdr() <= 0 {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
 	}
@@ -330,6 +332,38 @@ func TestRefunds(t *testing.T) {
 		other.RequestHash = []byte("other")
 		_, err = s.CreateRefund(t.Context(), other)
 		wantRefused(t, err, codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_IDEMPOTENCY_KEY_REUSED)
+	})
+
+	t.Run("E83 a conflict at DOKU", func(t *testing.T) {
+		s, b, id := paid(t, "conflict", 10_000)
+		if _, err := k.pool.Exec(t.Context(), `UPDATE attempts SET method = 'DANA', provider = 'DOKU' WHERE payment_id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+		b.status, b.answer = refundSucceeded, &providerv1.CreateRefundResponse{Outcome: providerv1.Outcome_OUTCOME_AMBIGUOUS, ProviderCode: "4095815"}
+		if res, err := s.CreateRefund(t.Context(), ask(id, "", 3000)); err != nil || res.GetRefund().GetStatus() != paymentv1.RefundStatus_REFUND_STATUS_UNKNOWN {
+			t.Fatalf("got %v, %v", res, err)
+		}
+		// DOKU can return the money again for another key (E84).
+		var key string
+		if err := k.pool.QueryRow(t.Context(), `SELECT r.provider_key FROM refunds r JOIN attempts a ON a.id = attempt_id WHERE payment_id = $1`, id).Scan(&key); err != nil || key != b.key {
+			t.Errorf("sent the key %q, stored %q, %v", b.key, key, err)
+		}
+		// It proves nothing, so the refund only fails if an admin says so.
+		b.hidden = true
+		if _, err := k.pool.Exec(t.Context(), `UPDATE refunds SET created_at = created_at - interval '23 hours' WHERE provider_key = $1`, key); err != nil {
+			t.Fatal(err)
+		}
+		_, err := s.CreateRefund(t.Context(), ask(id, "next", 3000))
+		wantRefused(t, err, codes.Aborted, inProgress)
+		want(t, id, "UNKNOWN 3000")
+		b.hidden, b.answer = false, nil
+		if _, err := s.CreateRefund(t.Context(), ask(id, "next", 7000)); err != nil {
+			t.Error(err)
+		}
+		want(t, id, "SUCCEEDED 3000", "SUCCEEDED 7000")
+		if b.sent != 2 || b.returned() != 10_000 {
+			t.Errorf("returned %d with %d requests", b.returned(), b.sent)
+		}
 	})
 
 	t.Run("a key of the payment", func(t *testing.T) {

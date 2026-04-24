@@ -293,8 +293,8 @@ func (r Rules) recordRefunds(ctx context.Context, tx pgx.Tx, paymentID, listed s
 		i := slices.IndexFunc(p.Refunds, func(f *Refund) bool { return f.ReferenceID == ans.ReferenceID })
 		if i < 0 {
 			// shortcut: a refund that somebody made at the provider does not lower our
-			// limit. Xendit and Midtrans refuse what is too much. Count it before DOKU,
-			// which does not.
+			// limit. The providers refuse what is too much, except that DOKU did not for
+			// refunds at the same moment. Count it if somebody refunds there by hand.
 			slog.WarnContext(ctx, "the provider has a refund that is not ours", "provider_refund_id", ans.ProviderRefundID)
 			continue
 		}
