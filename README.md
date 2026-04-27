@@ -1,56 +1,130 @@
 # payment-service
 
-Menyimpan pembayaran, percobaan, refund, dan daftar tinjauan, serta menjalankan state machine-nya.
+Stores the payments, attempts, refunds, and reviews of the Payment Orchestration Gateway, and decides how each of them changes. To run the whole system, start at [payment-platform](https://github.com/shoelfikar/payment-platform).
 
-Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang sebagai submodule di [payment-platform](https://github.com/shoelfikar/payment-platform), yang memuat cara menjalankan seluruh sistem.
+- A **payment** belongs to one order of one merchant.
+- An **attempt** is one request to one provider to get that payment paid. A payment can have several attempts.
+- A **refund** gives back money of one paid attempt.
+- A **review** is money that arrived but did not settle a payment. An admin handles it.
 
-> Service ini sedang dibangun. `CreatePayment`, `GetPayment`, dan `GetCheckout` untuk halaman bayar sudah melayani QRIS, virtual account, OVO, DANA, dan ShopeePay. `AdminListPayments` dan `AdminGetPayment` melayani dashboard. Webhook sudah bisa melunasi pembayaran. Hasil create yang tidak diketahui dicari ke provider. Pembayaran yang ditinggalkan ditutup. `CreateRefund` mengembalikan uang penuh atau sebagian. Refund yang hasilnya tidak diketahui belum diselesaikan sendiri.
+## Interfaces
 
-Server gRPC memakai mTLS dan hanya menerima `gateway-service`. `TLS_DIR` harus menunjuk ke folder berisi `tls.crt`, `tls.key`, dan `ca.crt`.
+| Interface | Direction | Use |
+|---|---|---|
+| gRPC on port 9090 | In | The methods of `PaymentService`. Only `gateway-service` may call them, with mTLS |
+| gRPC to `provider-service` | Out | Creates and finds transactions and refunds |
+| Kafka topic `provider.events.v1` | In | Tells which attempt or refund got a webhook |
+| Kafka topic `payment.events.v1` | Out | Tells that a payment is paid |
 
-Service ini memanggil `provider-service` lewat gRPC. Service ini membaca topik Kafka `provider.events.v1` dan mengirim `payment.events.v1`. Alamat Kafka ada di `KAFKA_BROKERS`.
+## Statuses
 
-Event webhook hanya menunjuk percobaan yang perlu diperiksa. Status dan jumlahnya diambil dari API provider sebelum pembayaran dinyatakan lunas.
-
-`DATABASE_URL` harus menunjuk ke database `payment_payment` dengan user bernama sama. Saat mulai, service menjalankan berkas baru di `migrations/`. Database dan user-nya dibuat oleh `make databases` di payment-platform.
-
-Jika respons create hilang, percobaan dicari lewat `reference_id` pada detik ke-1, 2, 4, 8, dan 10. Kode yang ditemukan dipakai tanpa create kedua. Pencarian QRIS di Midtrans tidak memuat kodenya, jadi create yang sama dikirim ulang satu kali dengan kunci yang sama selama umurnya di bawah 5 menit. Jika kodenya tetap tidak didapat, service membuat percobaan baru. Jika tidak ditemukan atau pencariannya error, service membuat percobaan baru, dan percobaan lama tetap dicari karena masih bisa dibayar. QRIS di DOKU hanya bisa dicari dengan ID transaksi dari DOKU. Jika respons create hilang, ID itu tidak diketahui, sehingga pencarian gagal dan service membuat percobaan baru setelah `REPLACE_AFTER`. Pencarian berkala juga mengirim ID transaksi yang sudah diberikan provider.
-
-Percobaan yang belum dibayar atau hasilnya belum diketahui diperiksa ke provider setiap menit sampai kedaluwarsa, setiap jam sampai 24 jam sesudahnya, lalu setiap hari. Karena itu webhook yang hilang tidak menghilangkan pembayaran. Pembayaran menjadi `EXPIRED` setelah waktunya habis dan tidak ada lagi percobaan yang ditunggu. Uang yang datang sesudahnya tetap melunasinya.
-
-`PAYMENT_TTL`, `OVO_LOCK`, `MAX_ATTEMPTS`, dan `REPLACE_AFTER` mengatur batas pembayaran. Nilai awalnya 24 jam, 17 menit, 5 percobaan, dan 10 detik. `REPLACE_AFTER` adalah lama hasil boleh tidak diketahui sebelum percobaan baru dibuat.
-
-`CHECKOUT_URL` adalah awal alamat halaman bayar, sama dengan milik `gateway-service`, dan service tidak mulai tanpa nilainya. DANA dan ShopeePay mengirim pelanggan kembali ke `<CHECKOUT_URL><token>/kembali`. Kembalinya pelanggan tidak mengubah status, karena alamat itu bisa dibuka siapa saja yang punya tautannya.
-
-Percobaan OVO mengunci pembayaran selama `OVO_LOCK`, karena permintaannya mungkin sudah muncul di ponsel pelanggan walaupun jawaban provider hilang. Selama itu percobaan baru ditolak untuk semua metode, dan percobaan OVO yang hilang tidak diganti otomatis. Kunci dibuka lebih awal hanya jika provider menyatakan gagal atau kedaluwarsa, atau jika permintaannya pasti tidak dibuat. Pencarian yang kosong tidak membukanya. `OVO_LOCK` harus lebih lama dari masa bayar di provider, yaitu 15 menit di Xendit. Nomor ponsel pelanggan diteruskan ke provider dan tidak disimpan.
-
-DOKU baru menjawab create OVO setelah pelanggan bertindak, atau setelah sekitar 70 detik. Karena itu jawaban ke merchant disimpan dan dikirim lebih dulu dengan percobaan `SENDING`, lalu create berjalan di latar belakang. Jika permintaannya pasti tidak terkirim, percobaan pindah ke provider berikutnya. Jika tidak ada provider lain, jawaban tadi dihapus, sehingga merchant bisa mencoba lagi dengan key yang sama. Service yang berhenti saat menunggu tidak mengirim ulang. Hasilnya dicari 110 detik setelah percobaan dibuat. Kode 68 dari DOKU tidak memastikan apa pun, jadi percobaannya tetap `UNKNOWN`, lalu `EXPIRED` 24 jam setelah kedaluwarsa.
-
-Refund mengembalikan uang dari satu percobaan yang lunas, paling banyak sejumlah uang yang masuk di percobaan itu. Refund disimpan sebelum provider dipanggil, lalu dikirim tepat satu kali, karena Xendit mengembalikan uang lagi untuk `reference_id` yang sama. Selama satu refund belum selesai, refund lain untuk percobaan itu ditolak. ShopeePay lewat Midtrans hanya bisa dikembalikan penuh. Daftar refund di provider dibaca sebelum tiap refund baru, saat webhook refund datang, dan secara berkala. Pemeriksaan pertama berjalan 30 detik setelah refund dibuat. Jedanya berlipat dua sampai satu jam, lalu menjadi sekali sehari setelah hari pertama.
-
-| Keadaan di daftar provider | Status refund |
+| Payment | Meaning |
 |---|---|
-| Ada | Mengikuti provider. Refund yang tercatat gagal tetapi ada di daftar dihitung lagi |
-| Tidak ada, dan provider menolak dengan `REFUND_IN_PROGRESS` atau `INELIGIBLE_TRANSACTION` | `FAILED` setelah satu menit. Penolakan itu saja tidak cukup, karena bisa menyesatkan |
-| Tidak ada, dan tidak ada penolakan | `NEEDS_REVIEW` setelah 24 jam, lalu admin memutuskan |
-| Daftar gagal dibaca | Tidak berubah |
+| `OPEN` | Nobody paid yet |
+| `PAID` | An attempt brought the exact amount |
+| `EXPIRED` | The time is over, and no attempt can be expected to bring money. Late money still makes the payment `PAID` |
 
-Refund yang belum selesai, termasuk `NEEDS_REVIEW`, menahan refund berikutnya. Keputusan admin tidak memindahkan uang. Admin, catatan, dan waktunya disimpan di `refund_decisions`.
+| Attempt | Meaning |
+|---|---|
+| `SENDING` | The create request is on its way |
+| `UNKNOWN` | The answer got lost or is not clear. The provider may have the payment |
+| `PENDING` | The provider has the payment, and the customer can pay it |
+| `PAID` | The money arrived |
+| `FAILED` | The provider reports a failure |
+| `EXPIRED` | The time to pay is over |
+| `NOT_CREATED` | The provider does not have the payment |
 
-Uang yang tidak melunasi pembayaran masuk ke `review_items`, satu baris per ID transaksi provider. Itu terjadi jika pembayarannya sudah lunas, termasuk saat satu `reference_id` dibayar dua kali, atau jika jumlahnya berbeda dari tagihan. Uang itu tidak pernah dikembalikan otomatis. Barisnya selesai dengan salah satu cara ini:
+| Refund | Meaning |
+|---|---|
+| `SENDING` | The refund request is on its way |
+| `UNKNOWN` | The answer got lost or is not clear. The money may have moved |
+| `PENDING` | The provider is working on the refund |
+| `NEEDS_REVIEW` | The provider does not list the refund after 24 hours. An admin decides |
+| `SUCCEEDED` | The money went back |
+| `FAILED` | The money did not go back |
 
-- Semua uang transaksi itu sudah kembali lewat refund yang berhasil. Refund sebagian belum menutupnya. Jika satu percobaan menerima beberapa transaksi, refund hanya mengembalikan transaksi pertama, sehingga baris transaksi lain tetap terbuka.
-- Admin menanganinya di luar sistem dan menulis catatan. Admin, catatan, dan waktunya disimpan di baris itu. Ini ditolak selama refund untuk transaksi itu belum selesai, dan setelahnya transaksi itu tidak bisa di-refund lagi. Keduanya mengunci baris pembayaran, sehingga hanya satu yang berhasil.
+## How a payment gets paid
 
-`paid_at` adalah waktu bayar dari provider. Jika provider tidak menyebutkannya, isinya waktu saat pembayaran itu diketahui.
+The service stores an attempt with a unique `reference_id` before it calls a provider. A webhook only names an attempt. The service then reads the status and the amount from the API of the provider, and only that answer settles the payment.
 
-Kedaluwarsa percobaan mengikuti provider jika lebih cepat dari yang diminta. Tautan DANA dan ShopeePay di Xendit, misalnya, habis 30 menit setelah dibuat.
+Lookups find a payment without a webhook too. The service asks about an open attempt every minute until it expires, every hour for the next 24 hours, and then once a day.
 
-`OTEL_EXPORTER_OTLP_ENDPOINT` adalah alamat penerima trace, misalnya `http://jaeger:4317`. Jika kosong, trace tidak dikirim, tetapi log tetap memuat `trace_id`.
+If a provider cannot be reached, nothing was created there. The service then makes a new attempt at the next provider of that method.
 
-Satu pembayaran punya satu trace. Trace dari permintaan pembuatannya disimpan di `payments.traceparent`, lalu dilanjutkan oleh pencarian, webhook, dan notifikasi. Pencarian rutin punya trace sendiri, supaya trace pembayaran tidak berisi ribuan span. Keduanya bisa dicari dengan tag `payment_id`.
+An attempt ends when the provider says so, if that is earlier than the requested time.
 
-Uji penyimpanan memakai Postgres di container, dan dilewati jika Docker tidak ada.
+## When the answer to a create request gets lost
+
+A timeout is not a failure, because the provider may have the payment.
+
+1. The attempt becomes `UNKNOWN`, and the service searches for its `reference_id` after 1, 2, 4, 8, and 10 seconds.
+2. If the search finds the payment with its code, number, or link, the customer gets it. No second request is sent.
+3. If the result is still missing after `REPLACE_AFTER`, the service makes a new attempt. It keeps searching for the old one, because the customer may still pay it.
+
+Midtrans does not return the QR code in a search. The service repeats the same create request there once, with the same key, while the attempt is younger than 5 minutes. This step is not verified up to a paid payment, because the Midtrans simulator refuses to pay QRIS.
+
+## OVO
+
+OVO asks the customer on the phone. That request can be on the phone even if the answer of the provider got lost. An OVO attempt therefore locks the payment for `OVO_LOCK`.
+
+- During the lock, the service refuses every new attempt, and does not replace a lost OVO attempt.
+- The lock ends early only if the provider reports a failure or an expiry, or if the request was certainly not created. An empty search does not end it.
+- `OVO_LOCK` must be longer than the time to pay at the provider, which is 15 minutes at Xendit.
+- The service passes the phone number of the customer to the provider and never stores it.
+
+DOKU answers an OVO request only after the customer acts, or after about 70 seconds. The merchant therefore gets an answer with a `SENDING` attempt first, and the request continues in the background. If the service stops meanwhile, it does not send the request again. It looks up the result 110 seconds after it made the attempt.
+
+## Refunds
+
+The service stores a refund first and sends it exactly once. Xendit gives the money back again if it gets the same `reference_id` twice.
+
+- One attempt can have only one unfinished refund at a time. `NEEDS_REVIEW` counts as unfinished.
+- The sum of all refunds cannot be more than the money that the attempt brought.
+- Virtual accounts and OVO have no refunds.
+
+The service compares its refunds with the list of the provider before each new refund, after a refund webhook, and at regular times. The first check runs 30 seconds after the refund. The waits then double up to one hour, and become one day after the first day.
+
+| The list of the provider | What happens to the refund |
+|---|---|
+| Has the refund | It takes the status of the provider, also if it was `FAILED` here |
+| Does not have it, and the provider refused it with `REFUND_IN_PROGRESS` or `INELIGIBLE_TRANSACTION` | It becomes `FAILED` after one minute. The refusal alone proves nothing, because Xendit sends it for refunds that it made too |
+| Does not have it, and its status is `UNKNOWN` | It becomes `NEEDS_REVIEW` after 24 hours |
+| Cannot be read | Nothing |
+
+The decision of an admin moves no money. The table `refund_decisions` keeps the admin, the note, and the time.
+
+## Reviews
+
+Money becomes a row in `review_items` if its payment is already paid, or if the amount is wrong. The service never refunds it by itself. There are two ways to close a review:
+
+- Refunds return all of the money. If one attempt received several transactions, refunds return only the first one, so the reviews of the others stay open.
+- An admin handles the money outside the system and writes a note. After that, the service refuses a refund of the same money.
+
+Both ways lock the payment, so only one of them can succeed.
+
+## Traces
+
+One payment has one trace. The service stores the trace of the create request in `payments.traceparent`, and the webhook, the notification, and the first lookups continue it. Routine lookups have their own traces. Search for the tag `payment_id` to find both.
+
+## Configuration
+
+| Variable | Content | Default |
+|---|---|---|
+| `DATABASE_URL` | The address of the database `payment_payment`, with the user of the same name | Required |
+| `TLS_DIR` | The folder with `tls.crt`, `tls.key`, and `ca.crt` | Required |
+| `KAFKA_BROKERS` | The address of Kafka, such as `kafka:9092` | Required |
+| `CHECKOUT_URL` | The start of the address of the payment page. DANA and ShopeePay return the customer to `<CHECKOUT_URL><token>/kembali` | Required |
+| `PAYMENT_TTL` | How long a customer can pay | `24h` |
+| `OVO_LOCK` | How long an OVO attempt locks the payment | `17m` |
+| `MAX_ATTEMPTS` | How many attempts a payment can have. Attempts that never reached a provider do not count | `5` |
+| `REPLACE_AFTER` | How long a result can stay unknown before the service makes a new attempt | `10s` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The receiver of the traces, such as `http://jaeger:4317`. If it is empty, no trace is sent | Empty |
+
+The service applies new files in `migrations/` when it starts. `make databases` in payment-platform creates the database and the user.
+
+## Develop
+
+Some tests start Postgres in a container. Without Docker, those tests are skipped.
 
 ```bash
 make test
