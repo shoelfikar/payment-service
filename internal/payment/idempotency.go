@@ -174,7 +174,7 @@ func (p *Payment) Proto() *paymentv1.Payment {
 			Provider:         commonv1.Provider(commonv1.Provider_value["PROVIDER_"+a.Provider]),
 			Status:           paymentv1.AttemptStatus(paymentv1.AttemptStatus_value["ATTEMPT_STATUS_"+string(a.Status)]),
 			NotCreatedReason: paymentv1.NotCreatedReason(paymentv1.NotCreatedReason_value["NOT_CREATED_REASON_"+string(a.Reason)]),
-			CreatedAt:        timestamppb.New(a.CreatedAt), ExpiresAt: timestamppb.New(a.ExpiresAt),
+			CreatedAt:        timestamppb.New(a.CreatedAt), ExpiresAt: timestamppb.New(a.payUntil()),
 		}
 		if a.UnknownAt != nil {
 			attempt.UnknownAt = timestamppb.New(*a.UnknownAt)

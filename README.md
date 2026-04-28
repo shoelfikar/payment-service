@@ -72,6 +72,8 @@ OVO asks the customer on the phone. That request can be on the phone even if the
 - `OVO_LOCK` must be longer than the time to pay at the provider, which is 15 minutes at Xendit.
 - The service passes the phone number of the customer to the provider and never stores it.
 
+The phone stops asking long before the lock ends: after 15 minutes at Xendit, 65 seconds at Midtrans, and about 70 seconds at DOKU. The `expires_at` of an OVO attempt in the API is that time. The time of Midtrans comes from its documentation and is not verified.
+
 DOKU answers an OVO request only after the customer acts, or after about 70 seconds. The merchant therefore gets an answer with a `SENDING` attempt first, and the request continues in the background. If the service stops meanwhile, it does not send the request again. It looks up the result 110 seconds after it made the attempt.
 
 ## Refunds
