@@ -48,6 +48,24 @@ const ovo = "OVO"
 // something on the phone, or after about 70 seconds.
 func (a *Attempt) Waits() bool { return a.Method == ovo && a.Provider == "DOKU" }
 
+// ovoTimes is how long OVO asks the customer on the phone. Nobody can change it.
+// The time of DOKU is measured.
+// https://docs.xendit.co/docs/ovo
+// https://docs.midtrans.com/reference/ewallet-ovo
+var ovoTimes = map[string]time.Duration{"XENDIT": 15 * time.Minute, "MIDTRANS": 65 * time.Second, "DOKU": 70 * time.Second}
+
+// payUntil is when the customer can no longer pay. Only Midtrans tells that for
+// OVO. ExpiresAt stays as it is, because lookups get rare after it, and money
+// that OVO reports late must still show soon.
+func (a *Attempt) payUntil() time.Time {
+	if d, ok := ovoTimes[a.Provider]; ok && a.Method == ovo {
+		if end := a.CreatedAt.Add(d); end.Before(a.ExpiresAt) {
+			return end
+		}
+	}
+	return a.ExpiresAt
+}
+
 var (
 	ErrNotOpen         = errors.New("payment is not open")
 	ErrLocked          = errors.New("an OVO attempt locks the payment")
