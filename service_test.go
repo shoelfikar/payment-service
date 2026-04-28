@@ -99,22 +99,34 @@ type provider struct {
 	creates atomic.Int32
 	returns atomic.Value // the return address of the last create
 	phone   atomic.Value // the phone of the last create
+	sent    atomic.Pointer[providerv1.CreateTransactionRequest]
 	find    func() ([]*providerv1.Transaction, error)
+	known   map[string][]*providerv1.Transaction // by reference, replaces find
 	finds   atomic.Int32
-	gone    atomic.Bool // SelectProvider finds nothing
+	gone    atomic.Bool  // SelectProvider finds nothing
+	first   atomic.Int32 // the provider that SelectProvider picks, Xendit by default
+	second  atomic.Int32 // the one after it, none by default
+	asked   atomic.Int32 // the provider of the last search
+	wanted  atomic.Value // the transaction ID of the last search
+	bank    *bank        // answers about refunds
 }
 
 func (p *provider) SelectProvider(_ context.Context, r *providerv1.SelectProviderRequest) (*providerv1.SelectProviderResponse, error) {
-	if p.gone.Load() || slices.Contains(r.GetExclude(), commonv1.Provider_PROVIDER_XENDIT) {
+	first := cmp.Or(commonv1.Provider(p.first.Load()), commonv1.Provider_PROVIDER_XENDIT)
+	if second := commonv1.Provider(p.second.Load()); second != 0 && slices.Contains(r.GetExclude(), first) {
+		first = second
+	}
+	if p.gone.Load() || slices.Contains(r.GetExclude(), first) {
 		return nil, status.Error(codes.Unavailable, "none")
 	}
-	return &providerv1.SelectProviderResponse{Provider: commonv1.Provider_PROVIDER_XENDIT}, nil
+	return &providerv1.SelectProviderResponse{Provider: first}, nil
 }
 
 func (p *provider) CreateTransaction(ctx context.Context, r *providerv1.CreateTransactionRequest) (*providerv1.CreateTransactionResponse, error) {
 	p.creates.Add(1)
 	p.returns.Store(r.GetReturnUrl())
 	p.phone.Store(r.GetCustomerPhone())
+	p.sent.Store(r)
 	if r.GetReferenceId() == "" || r.GetProviderKey() == "" || r.GetAmountIdr() != 10_000 || r.GetMethod() != cmp.Or(p.method, commonv1.Method_METHOD_QRIS) || time.Until(r.GetExpiresAt().AsTime()) < 23*time.Hour {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
 	}
@@ -123,8 +135,13 @@ func (p *provider) CreateTransaction(ctx context.Context, r *providerv1.CreateTr
 
 func (p *provider) FindTransactions(_ context.Context, r *providerv1.FindTransactionsRequest) (*providerv1.FindTransactionsResponse, error) {
 	p.finds.Add(1)
+	p.asked.Store(int32(r.GetProvider()))
+	p.wanted.Store(r.GetProviderTransactionId())
 	if r.GetMethod() != cmp.Or(p.method, commonv1.Method_METHOD_QRIS) {
 		return nil, status.Errorf(codes.InvalidArgument, "bad request: %v", r)
+	}
+	if p.known != nil {
+		return &providerv1.FindTransactionsResponse{Transactions: p.known[r.GetReferenceId()]}, nil
 	}
 	found, err := p.find()
 	return &providerv1.FindTransactionsResponse{Transactions: found}, err
@@ -159,6 +176,20 @@ func (c client) FindTransactions(ctx context.Context, r *providerv1.FindTransact
 		return nil, err
 	}
 	return c.provider.FindTransactions(ctx, r)
+}
+
+func (c client) FindRefunds(ctx context.Context, r *providerv1.FindRefundsRequest, _ ...grpc.CallOption) (*providerv1.FindRefundsResponse, error) {
+	if err := limited(ctx); err != nil {
+		return nil, err
+	}
+	return c.bank.find(r)
+}
+
+func (c client) CreateRefund(ctx context.Context, r *providerv1.CreateRefundRequest, _ ...grpc.CallOption) (*providerv1.CreateRefundResponse, error) {
+	if err := limited(ctx); err != nil {
+		return nil, err
+	}
+	return c.bank.create(r)
 }
 
 func outcome(o providerv1.Outcome) func(context.Context) (*providerv1.CreateTransactionResponse, error) {

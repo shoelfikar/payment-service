@@ -25,13 +25,15 @@ func (s *service) providerEvent(ctx context.Context, e events.Event) (func(pgx.T
 	if err := proto.Unmarshal(e.Value, &in); err != nil {
 		return nil, err
 	}
-	// shortcut: refunds do not exist yet, so nobody asked for this one. Change it
-	// together with the refund API.
-	if in.GetSubject() != providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT {
-		return nil, fmt.Errorf("no handler for %s", in.GetSubject())
-	}
 	ctx = telemetry.With(ctx, "reference_id", in.GetReferenceId())
 	provider := strings.TrimPrefix(in.GetProvider().String(), "PROVIDER_")
+	switch in.GetSubject() {
+	case providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT:
+	case providerv1.WebhookSubject_WEBHOOK_SUBJECT_REFUND:
+		return s.refundEvent(ctx, provider, in.GetReferenceId())
+	default:
+		return nil, fmt.Errorf("no handler for %s", in.GetSubject())
+	}
 	var paymentID, attemptID, method, traceparent string
 	err := s.db.QueryRow(ctx, `SELECT payment_id, a.id, method, traceparent FROM attempts a JOIN payments p ON p.id = payment_id WHERE reference_id = $1 AND provider = $2`, in.GetReferenceId(), provider).
 		Scan(&paymentID, &attemptID, &method, &traceparent)
@@ -45,7 +47,13 @@ func (s *service) providerEvent(ctx context.Context, e events.Event) (func(pgx.T
 	// Providers do not send our trace back.
 	ctx, span := inPaymentTrace(ctx, "check webhook", traceparent)
 	defer span.End()
-	answers, err := s.find(ctx, provider, method, in.GetReferenceId())
+	answers, err := s.find(ctx, provider, method, in.GetReferenceId(), in.GetProviderTransactionId())
+	if errors.Is(err, errUnknownStatus) {
+		// E38: the lookups go on. Asking again now would only fill the dead letter
+		// topic, because DOKU also sends this for a payment that nobody paid (E96).
+		slog.WarnContext(ctx, "a webhook changes nothing", "err", err)
+		return func(pgx.Tx) error { return nil }, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -92,12 +100,15 @@ func toAnswers(found []*providerv1.Transaction) []payment.Answer {
 
 // toAnswer is false for a status that we do not know. It changes nothing.
 func toAnswer(t *providerv1.Transaction) (payment.Answer, bool) {
-	var ends time.Time
+	var ends, paid time.Time
 	if t.GetExpiresAt() != nil {
 		ends = t.GetExpiresAt().AsTime()
 	}
+	if t.GetPaidAt() != nil {
+		paid = t.GetPaidAt().AsTime()
+	}
 	return payment.Answer{
 		Status:        payment.AttemptStatus(strings.TrimPrefix(t.GetStatus().String(), "TRANSACTION_STATUS_")),
-		TransactionID: t.GetProviderTransactionId(), AmountIDR: t.GetAmountIdr(), Instruction: t.GetInstruction(), ExpiresAt: ends,
+		TransactionID: t.GetProviderTransactionId(), AmountIDR: t.GetAmountIdr(), PaidAt: paid, Instruction: t.GetInstruction(), ExpiresAt: ends,
 	}, t.GetStatus() != providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED
 }

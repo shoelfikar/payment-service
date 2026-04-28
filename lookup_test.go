@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -36,9 +37,11 @@ type lookupTest struct{ pool *pgxpool.Pool }
 // last function also answers all later ones.
 func (k lookupTest) setup(t *testing.T, creates ...createFunc) (*service, *provider) {
 	t.Helper()
-	// Attempts of earlier tests must not reach this provider.
-	if _, err := k.pool.Exec(t.Context(), `UPDATE attempts SET next_lookup_at = '2100-01-01' WHERE next_lookup_at IS NOT NULL`); err != nil {
-		t.Fatal(err)
+	// Attempts and refunds of earlier tests must not reach this provider.
+	for _, table := range []string{"attempts", "refunds"} {
+		if _, err := k.pool.Exec(t.Context(), `UPDATE `+table+` SET next_lookup_at = '2100-01-01' WHERE next_lookup_at IS NOT NULL`); err != nil {
+			t.Fatal(err)
+		}
 	}
 	p := &provider{}
 	p.create = func(ctx context.Context) (*providerv1.CreateTransactionResponse, error) {
@@ -61,6 +64,7 @@ func (k lookupTest) advance(t *testing.T, id string, d time.Duration) {
 	for _, q := range []string{
 		`UPDATE payments SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval, locked_until = locked_until - $2::interval WHERE id = $1`,
 		`UPDATE attempts SET created_at = created_at - $2::interval, expires_at = expires_at - $2::interval, unknown_at = unknown_at - $2::interval, next_lookup_at = next_lookup_at - $2::interval WHERE payment_id = $1`,
+		`UPDATE refunds SET created_at = created_at - $2::interval, next_lookup_at = next_lookup_at - $2::interval WHERE attempt_id IN (SELECT id FROM attempts WHERE payment_id = $1)`,
 	} {
 		if _, err := k.pool.Exec(t.Context(), q, id, d); err != nil {
 			t.Fatal(err)
@@ -123,6 +127,41 @@ func (k lookupTest) finds(s txStatus) findFunc {
 		tx.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: "found"}}
 		return []*providerv1.Transaction{tx}, nil
 	}
+}
+
+// A lookup searches with the transaction ID from the create, and without one
+// after an ambiguous create, which gave none.
+func TestLookupSendsTransactionID(t *testing.T) {
+	k := lookupTest{testDB(t)}
+	paid := func(tx string) func() ([]*providerv1.Transaction, error) {
+		return func() ([]*providerv1.Transaction, error) {
+			return []*providerv1.Transaction{transaction(tx, isPaid, 10_000)}, nil
+		}
+	}
+
+	t.Run("the create gave an ID", func(t *testing.T) {
+		s, p := k.setup(t, confirmed)
+		p.find = paid("pr-1")
+		id := k.order(t, s, "known-id")
+		k.advance(t, id, 2*time.Minute)
+		k.due(t, s)
+		if got := p.wanted.Load(); got != "pr-1" {
+			t.Errorf("searched for %q, want %q", got, "pr-1")
+		}
+		k.check(t, id, "PAID", "PAID+")
+	})
+
+	t.Run("the create was ambiguous", func(t *testing.T) {
+		s, p := k.setup(t, outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS))
+		p.find = paid("pr-2")
+		id := k.order(t, s, "no-id")
+		k.advance(t, id, time.Second)
+		k.due(t, s)
+		if got := p.wanted.Load(); got != "" {
+			t.Errorf("searched for %q, want none", got)
+		}
+		k.check(t, id, "PAID", "PAID")
+	})
 }
 
 // The answer with the number is lost, so only the lookup can bring it.
@@ -196,6 +235,188 @@ func TestLostWallet(t *testing.T) {
 	if a := last(); a.GetStatus() != paymentv1.AttemptStatus_ATTEMPT_STATUS_EXPIRED || p.creates.Load() != 1 {
 		t.Errorf("got %v after %d creates", a, p.creates.Load())
 	}
+}
+
+// A search at Midtrans finds a payment by QRIS without its code.
+func TestLostCode(t *testing.T) {
+	k := lookupTest{testDB(t)}
+	const qris, wallet = commonv1.Method_METHOD_QRIS, commonv1.Method_METHOD_DANA
+	const midtrans, doku = commonv1.Provider_PROVIDER_MIDTRANS, commonv1.Provider_PROVIDER_DOKU
+	ambiguous := outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS)
+	found := func(s txStatus) findFunc {
+		return func() ([]*providerv1.Transaction, error) {
+			return []*providerv1.Transaction{transaction("pr-1", s, 10_000)}, nil
+		}
+	}
+	answers := func(id, code string) createFunc {
+		return func(context.Context) (*providerv1.CreateTransactionResponse, error) {
+			tx := transaction(id, isPending, 10_000)
+			tx.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: code}}
+			return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: tx}, nil
+		}
+	}
+	start := func(t *testing.T, name string, by commonv1.Provider, m commonv1.Method, creates ...createFunc) (*service, *provider, string) {
+		t.Helper()
+		s, p := k.setup(t, append([]createFunc{ambiguous}, creates...)...)
+		p.method, p.find = m, k.nothing
+		p.first.Store(int32(by))
+		r := request("code-" + name)
+		r.Method = m
+		res, err := s.CreatePayment(t.Context(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, p, res.GetPayment().GetId()
+	}
+
+	t.Run("E35 the same create returns the code", func(t *testing.T) {
+		s, p, id := start(t, "again", midtrans, qris, func(ctx context.Context) (*providerv1.CreateTransactionResponse, error) {
+			// Without this, a process that dies here would send it once more.
+			var stored bool
+			if err := k.pool.QueryRow(ctx, `SELECT resent_at IS NOT NULL FROM attempts WHERE provider_transaction_id = 'pr-1' ORDER BY created_at DESC LIMIT 1`).Scan(&stored); err != nil || !stored {
+				t.Errorf("stored before the request: %v, %v", stored, err)
+			}
+			return answers("pr-1", "same")(ctx)
+		})
+		first := p.sent.Load()
+		p.find = found(isPending)
+		k.advance(t, id, time.Second)
+		k.due(t, s)
+		k.check(t, id, "OPEN", "PENDING+")
+		again := p.sent.Load()
+		if again == first || again.GetReferenceId() != first.GetReferenceId() || again.GetProviderKey() != first.GetProviderKey() || again.GetProvider() != midtrans {
+			t.Errorf("sent %v, then %v", first, again)
+		}
+		for range 3 {
+			k.advance(t, id, time.Minute)
+			k.due(t, s)
+		}
+		k.check(t, id, "OPEN", "PENDING+")
+		if n := p.creates.Load(); n != 2 {
+			t.Errorf("%d creates", n)
+		}
+	})
+
+	for name, c := range map[string]struct {
+		by     commonv1.Provider
+		method commonv1.Method
+		wait   time.Duration
+		second createFunc
+		resent bool
+	}{
+		"E36 the answer is unclear":     {midtrans, qris, time.Second, ambiguous, true},
+		"E36 it is refused":             {midtrans, qris, time.Second, outcome(providerv1.Outcome_OUTCOME_REJECTED), true},
+		"E36 it is never sent":          {midtrans, qris, time.Second, outcome(providerv1.Outcome_OUTCOME_NOT_SENT), true},
+		"E36 it makes another payment":  {midtrans, qris, time.Second, answers("pr-2", "other"), true},
+		"E36 the key is 5 minutes old":  {midtrans, qris, 5 * time.Minute, nil, false},
+		"the link of a wallet at DOKU":  {doku, wallet, time.Second, nil, false},
+		"another provider without code": {commonv1.Provider_PROVIDER_XENDIT, qris, time.Second, nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			creates := []createFunc{answers("pr-3", "new")}
+			if c.resent {
+				creates = append([]createFunc{c.second}, creates...)
+			}
+			s, p, id := start(t, name, c.by, c.method, creates...)
+			first := p.sent.Load()
+			p.find = found(isPending)
+			k.advance(t, id, c.wait)
+			k.due(t, s)
+			k.check(t, id, "OPEN", "PENDING", "PENDING+")
+			if n := int(p.creates.Load()); n != 1+len(creates) {
+				t.Errorf("%d creates", n)
+			}
+			if last := p.sent.Load(); last.GetReferenceId() == first.GetReferenceId() || last.GetProviderKey() == first.GetProviderKey() {
+				t.Error("the new attempt has the reference or the key of the old one")
+			}
+			// The old one can still get paid.
+			p.find = found(isPaid)
+			k.advance(t, id, 2*time.Minute)
+			k.due(t, s)
+			if got := k.attempts(t, id)[0]; got != "PAID" {
+				t.Errorf("the old attempt is %s", got)
+			}
+		})
+	}
+
+	// The customer may have both links, for example if the answer came after we
+	// stopped waiting for it.
+	for name, order := range map[string][2]int{"the old link first": {0, 1}, "the new link first": {1, 0}} {
+		t.Run("both links of a wallet at DOKU get paid, "+name, func(t *testing.T) {
+			s, p, id := start(t, name, doku, wallet, answers("pr-new", "new"))
+			references := []string{p.sent.Load().GetReferenceId()}
+			p.known = map[string][]*providerv1.Transaction{references[0]: {transaction("pr-old", isPending, 10_000)}}
+			k.advance(t, id, time.Second)
+			k.due(t, s)
+			k.check(t, id, "OPEN", "PENDING", "PENDING+")
+			references = append(references, p.sent.Load().GetReferenceId())
+			p.known[references[1]] = []*providerv1.Transaction{transaction("pr-new", isPending, 10_000)}
+			for _, i := range order {
+				p.known[references[i]] = []*providerv1.Transaction{transaction([]string{"pr-old", "pr-new"}[i], isPaid, 10_000)}
+				k.advance(t, id, 2*time.Minute)
+				k.due(t, s)
+			}
+			k.check(t, id, "PAID", "PAID", "PAID+")
+			var events int
+			var review string
+			if err := k.pool.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM outbox WHERE key = $1),
+				(SELECT string_agg(a.number || ' ' || r.amount_idr || ' ' || r.reason, ',') FROM review_items r JOIN attempts a ON a.id = r.attempt_id WHERE a.payment_id::text = $1)`, id).Scan(&events, &review); err != nil {
+				t.Fatal(err)
+			}
+			if want := fmt.Sprintf("%d 10000 EXTRA_PAYMENT", order[1]+1); events != 1 || review != want || p.creates.Load() != 2 {
+				t.Errorf("%d events, review %q, want %q, %d creates", events, review, want, p.creates.Load())
+			}
+		})
+	}
+
+	t.Run("a process that died does not send it again", func(t *testing.T) {
+		s, p, id := start(t, "died", midtrans, qris, answers("pr-3", "new"))
+		p.find = found(isPending)
+		if _, err := k.pool.Exec(t.Context(), `UPDATE attempts SET resent_at = now() WHERE payment_id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+		k.advance(t, id, time.Second)
+		k.due(t, s)
+		k.check(t, id, "OPEN", "PENDING", "PENDING+")
+		if n := p.creates.Load(); n != 2 {
+			t.Errorf("%d creates", n)
+		}
+	})
+
+	t.Run("a process that died before it", func(t *testing.T) {
+		s, p, id := start(t, "before", midtrans, qris, answers("pr-1", "same"))
+		p.find = found(isPending)
+		if _, err := k.pool.Exec(t.Context(), `UPDATE attempts SET status = 'PENDING', provider_transaction_id = 'pr-1' WHERE payment_id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+		k.advance(t, id, time.Minute)
+		k.due(t, s)
+		k.check(t, id, "OPEN", "PENDING+")
+	})
+
+	t.Run("a search that finds the money sends nothing", func(t *testing.T) {
+		s, p, id := start(t, "paid", midtrans, qris, answers("pr-1", "same"))
+		p.find = found(isPaid)
+		k.advance(t, id, time.Second)
+		k.due(t, s)
+		k.check(t, id, "PAID", "PAID")
+		if n := p.creates.Load(); n != 1 {
+			t.Errorf("%d creates", n)
+		}
+	})
+
+	t.Run("a newer attempt has a code", func(t *testing.T) {
+		s, p, id := start(t, "newer", midtrans, qris, answers("pr-3", "new"))
+		k.advance(t, id, 11*time.Second)
+		k.due(t, s)
+		p.find = found(isPending)
+		k.advance(t, id, time.Minute)
+		k.due(t, s)
+		k.check(t, id, "OPEN", "PENDING", "PENDING+")
+		if n := p.creates.Load(); n != 2 {
+			t.Errorf("%d creates", n)
+		}
+	})
 }
 
 func TestOVOLock(t *testing.T) {
@@ -275,10 +496,15 @@ func TestOVOLock(t *testing.T) {
 			}
 		})
 	}
-	// We never need the phone again, so it must not be stored.
+	k.hasNo(t, "81234567890")
+}
+
+// hasNo checks that a phone is not stored, because we never need it again.
+func (k lookupTest) hasNo(t *testing.T, phone string) {
+	t.Helper()
 	for _, table := range []string{"payments", "attempts", "idempotency_keys", "outbox"} {
 		var kept bool
-		if err := k.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM `+table+` r WHERE r::text LIKE '%81234567890%')`).Scan(&kept); err != nil || kept {
+		if err := k.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM `+table+` r WHERE r::text LIKE '%' || $1 || '%')`, phone).Scan(&kept); err != nil || kept {
 			t.Errorf("%s has the phone: %v, %v", table, kept, err)
 		}
 	}
@@ -319,6 +545,25 @@ func TestLookups(t *testing.T) {
 		}
 		if n := p.creates.Load(); n != 1 {
 			t.Errorf("%d creates", n)
+		}
+	})
+
+	t.Run("a new provider order only changes new attempts", func(t *testing.T) {
+		s, p := setup(t, ambiguous)
+		p.find = finds(isPending)
+		old := order(t, s, "before")
+		p.first.Store(int32(commonv1.Provider_PROVIDER_MIDTRANS))
+		next := order(t, s, "after")
+		for id, want := range map[string]commonv1.Provider{old: commonv1.Provider_PROVIDER_XENDIT, next: commonv1.Provider_PROVIDER_MIDTRANS} {
+			advance(t, id, time.Second)
+			due(t, s)
+			if got := commonv1.Provider(p.asked.Load()); got != want {
+				t.Errorf("searched at %s, want %s", got, want)
+			}
+			var stored string
+			if err := pool.QueryRow(t.Context(), `SELECT string_agg(provider, ',') FROM attempts WHERE payment_id = $1`, id).Scan(&stored); err != nil || "PROVIDER_"+stored != want.String() {
+				t.Errorf("stored %s, %v", stored, err)
+			}
 		}
 	})
 

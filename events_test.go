@@ -90,6 +90,8 @@ func TestProviderEvents(t *testing.T) {
 		"paid":                          {[]*providerv1.Transaction{transaction("pr-1", isPaid, 10_000)}, "PAID", "PAID", 1, 0},
 		"E49 not paid at the provider":  {[]*providerv1.Transaction{transaction("pr-1", isPending, 10_000)}, "OPEN", "PENDING", 0, 0},
 		"expired":                       {[]*providerv1.Transaction{transaction("pr-1", isExpired, 10_000)}, "OPEN", "EXPIRED", 0, 0},
+		"E38 and E96 unknown status":    {[]*providerv1.Transaction{transaction("pr-1", isUnknown, 10_000)}, "OPEN", "PENDING", 0, 0},
+		"E96 only one is unknown":       {[]*providerv1.Transaction{transaction("pr-0", isUnknown, 10_000), transaction("pr-1", isPaid, 10_000)}, "PAID", "PAID", 1, 0},
 		"failed":                        {[]*providerv1.Transaction{transaction("pr-1", isFailed, 10_000)}, "OPEN", "FAILED", 0, 0},
 		"E63 another amount":            {[]*providerv1.Transaction{transaction("wa-1", isPaid, 9_000)}, "OPEN", "PAID", 0, 1},
 		"paid twice at the provider":    {[]*providerv1.Transaction{transaction("two-1", isPaid, 10_000), transaction("two-2", isPaid, 10_000)}, "PAID", "PAID", 1, 1},
@@ -144,6 +146,27 @@ func TestProviderEvents(t *testing.T) {
 		check(t, id, "PAID", "PAID", 1, 0)
 	})
 
+	// Midtrans only finds the first payment by its reference.
+	t.Run("E37 the webhook names another payment of the reference", func(t *testing.T) {
+		first, second := transaction("mt-1", isPaid, 10_000), transaction("mt-2", isPaid, 10_000)
+		p := &provider{create: confirmed}
+		s := &service{db: pool, rules: payment.DefaultRules, provider: client{p}}
+		id, reference := order(t, s, "names")
+		for _, c := range []struct {
+			transaction string
+			found       []*providerv1.Transaction
+		}{{"mt-1", []*providerv1.Transaction{first}}, {"mt-2", []*providerv1.Transaction{first, second}}} {
+			p.find = finds(c.found...)
+			if err := receive(t.Context(), s, event(reference, func(w *providerv1.WebhookReceived) { w.ProviderTransactionId = c.transaction })); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.wanted.Load(); got != c.transaction {
+				t.Errorf("searched for %q, want %q", got, c.transaction)
+			}
+		}
+		check(t, id, "PAID", "PAID", 1, 1)
+	})
+
 	t.Run("a webhook solves an unknown attempt", func(t *testing.T) {
 		p := &provider{create: outcome(providerv1.Outcome_OUTCOME_AMBIGUOUS), find: finds(transaction("pr-1", isPaid, 10_000))}
 		s := &service{db: pool, rules: payment.DefaultRules, provider: client{p}}
@@ -177,7 +200,6 @@ func TestProviderEvents(t *testing.T) {
 		}
 		for name, find := range map[string]func() ([]*providerv1.Transaction, error){
 			"an empty answer":        finds(),
-			"an unknown status":      finds(transaction("pr-1", isUnknown, 10_000)),
 			"E50 the provider fails": func() ([]*providerv1.Transaction, error) { return nil, status.Error(codes.Aborted, "xendit is down") },
 		} {
 			p.find = find

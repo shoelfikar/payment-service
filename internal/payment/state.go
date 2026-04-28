@@ -44,6 +44,10 @@ const (
 
 const ovo = "OVO"
 
+// Waits is true if the provider answers the create only after the customer did
+// something on the phone, or after about 70 seconds.
+func (a *Attempt) Waits() bool { return a.Method == ovo && a.Provider == "DOKU" }
+
 var (
 	ErrNotOpen         = errors.New("payment is not open")
 	ErrLocked          = errors.New("an OVO attempt locks the payment")
@@ -58,8 +62,11 @@ type Payment struct {
 	CreatedAt, ExpiresAt           time.Time
 	// LockedUntil is nil when no OVO attempt blocks new attempts.
 	LockedUntil *time.Time
-	// Attempts has the oldest one first.
+	// Attempts and Refunds have the oldest one first.
 	Attempts []*Attempt
+	Refunds  []*Refund
+	// Traceparent is the trace that made the payment.
+	Traceparent string
 }
 
 type Attempt struct {
@@ -68,10 +75,15 @@ type Attempt struct {
 	Status                   AttemptStatus
 	Reason                   Reason
 	TransactionID            string
+	PaidIDR                  int64 // what came in for TransactionID
 	Instruction              *commonv1.Instruction
 	CreatedAt, ExpiresAt     time.Time
 	UnknownAt                *time.Time // when it became Unknown
+	ResentAt                 *time.Time // when its create was sent again
 	NextLookup               *time.Time
+	// HandledOutside is true if an admin ended the review of this money without a
+	// refund.
+	HandledOutside bool
 }
 
 // Answer is what the API of a provider says about an attempt.
@@ -81,22 +93,11 @@ type Answer struct {
 	// TransactionID may be empty. One attempt can be paid more than once, and
 	// then each payment has its own ID.
 	TransactionID string
-	AmountIDR     int64 // for Paid
+	AmountIDR     int64     // for Paid
+	PaidAt        time.Time // zero if the provider does not tell
 	Instruction   *commonv1.Instruction
 	ExpiresAt     time.Time // zero if the provider does not tell
 }
-
-// Review is money that did not settle the payment.
-type Review struct {
-	TransactionID string
-	AmountIDR     int64
-	Reason        string
-}
-
-const (
-	extraPayment = "EXTRA_PAYMENT"
-	wrongAmount  = "WRONG_AMOUNT"
-)
 
 // Rules has the limits of the state machine.
 type Rules struct {
@@ -108,14 +109,19 @@ type Rules struct {
 	// SendTimeout is when an attempt without an answer counts as unknown. It must
 	// be longer than any call to a provider.
 	SendTimeout time.Duration
+	// WaitTimeout is the same for an attempt that waits for the customer.
+	WaitTimeout time.Duration
 	// ReplaceAfter is how long a result may stay unknown before the customer
 	// gets another attempt.
 	ReplaceAfter time.Duration
+	// ResendWithin is how long after the first create Midtrans still knows its
+	// key. After that, the same create is refused.
+	ResendWithin time.Duration
 }
 
 // DefaultRules has starting values. Only the first and last come from the PRD
 // as they are. The OVO lock is 15 minutes and a margin.
-var DefaultRules = Rules{PaymentTTL: 24 * time.Hour, OVOLock: 17 * time.Minute, MaxAttempts: 5, Grace: 24 * time.Hour, SendTimeout: 30 * time.Second, ReplaceAfter: 10 * time.Second}
+var DefaultRules = Rules{PaymentTTL: 24 * time.Hour, OVOLock: 17 * time.Minute, MaxAttempts: 5, Grace: 24 * time.Hour, SendTimeout: 30 * time.Second, WaitTimeout: 110 * time.Second, ReplaceAfter: 10 * time.Second, ResendWithin: 5 * time.Minute}
 
 // moves lists the statuses that can follow a status. Paid is not in it, because
 // it can follow all of them: money that arrives is never refused.
@@ -123,6 +129,13 @@ var moves = map[AttemptStatus][]AttemptStatus{
 	Sending: {Unknown, Pending, Failed, Expired, NotCreated},
 	Unknown: {Pending, Failed, Expired, NotCreated},
 	Pending: {Failed, Expired},
+}
+
+func (r Rules) sendTimeout(a *Attempt) time.Duration {
+	if a.Waits() {
+		return r.WaitTimeout
+	}
+	return r.SendTimeout
 }
 
 // start adds an attempt that is about to be sent.
@@ -162,7 +175,7 @@ type result struct {
 // record applies an answer about a, which is an attempt of p.
 func (r Rules) record(p *Payment, a *Attempt, ans Answer, now time.Time) result {
 	if ans.Status == Paid {
-		return r.recordPaid(p, a, ans)
+		return r.recordPaid(p, a, ans, now)
 	}
 	// A late answer can still bring what an earlier one left out.
 	a.TransactionID = cmp.Or(a.TransactionID, ans.TransactionID)
@@ -202,9 +215,9 @@ func (r Rules) record(p *Payment, a *Attempt, ans Answer, now time.Time) result 
 	return result{}
 }
 
-func (r Rules) recordPaid(p *Payment, a *Attempt, ans Answer) result {
+func (r Rules) recordPaid(p *Payment, a *Attempt, ans Answer, now time.Time) result {
 	review := func(reason string) result {
-		return result{review: &Review{cmp.Or(ans.TransactionID, a.ReferenceID), ans.AmountIDR, reason}}
+		return result{review: &Review{TransactionID: cmp.Or(ans.TransactionID, a.ReferenceID), AmountIDR: ans.AmountIDR, Reason: reason, PaidAt: cmp.Or(ans.PaidAt, now), CreatedAt: now}}
 	}
 	if a.Status == Paid {
 		known := a.TransactionID
@@ -214,7 +227,7 @@ func (r Rules) recordPaid(p *Payment, a *Attempt, ans Answer) result {
 		}
 		return review(extraPayment)
 	}
-	a.Status, a.Reason = Paid, ""
+	a.Status, a.Reason, a.PaidIDR = Paid, "", ans.AmountIDR
 	// A refund needs the transaction that was paid, not the one that was made.
 	a.TransactionID = cmp.Or(ans.TransactionID, a.TransactionID)
 	if p.Status == StatusPaid {

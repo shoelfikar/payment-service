@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 
@@ -25,21 +26,30 @@ const (
 	lookupIdle = 250 * time.Millisecond
 )
 
-// lookups asks the providers about unknown attempts until ctx ends. Every
-// instance may run it.
+// lookups asks the providers about unknown attempts and refunds until ctx ends.
+// Every instance may run it.
 func (s *service) lookups(ctx context.Context) error {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() { poll(ctx, s.db, payment.ClaimRefundLookup, s.refundLookup) })
+	poll(ctx, s.db, payment.ClaimLookup, s.lookup)
+	return nil
+}
+
+// poll handles what claim returns, several at the same time. It ends with ctx.
+func poll[T any](ctx context.Context, db *pgxpool.Pool, claim func(context.Context, *pgxpool.Pool) (*T, error), handle func(context.Context, *T) error) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	slots := make(chan struct{}, maxLookups)
 	for {
 		wait := time.Duration(0)
 		slots <- struct{}{}
-		l, err := payment.ClaimLookup(ctx, s.db)
+		l, err := claim(ctx, db)
 		if err == nil && l != nil {
 			wg.Go(func() {
 				defer func() { <-slots }()
-				if err := s.lookup(ctx, l); err != nil && ctx.Err() == nil {
-					slog.ErrorContext(ctx, "lookup failed", "attempt_id", l.AttemptID, "err", err)
+				if err := handle(ctx, l); err != nil && ctx.Err() == nil {
+					slog.ErrorContext(ctx, "lookup failed", "lookup", *l, "err", err)
 				}
 			})
 		} else {
@@ -52,7 +62,7 @@ func (s *service) lookups(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-time.After(wait):
 		}
 	}
@@ -114,10 +124,41 @@ func (s *service) lookup(ctx context.Context, l *payment.Lookup) error {
 	if err := s.lookupOne(telemetry.With(ctx, "attempt_id", l.AttemptID), l); err != nil {
 		return err
 	}
-	if l.Status == payment.Pending {
-		return nil // the customer has a code
+	if l.HasCode {
+		return nil
+	}
+	if done, err := s.resend(ctx, l.PaymentID); done || err != nil {
+		return err
 	}
 	return s.replace(ctx, l.PaymentID)
+}
+
+// resend gets the code of a payment that a search found without it. It returns
+// false if the customer still needs another attempt.
+func (s *service) resend(ctx context.Context, paymentID string) (bool, error) {
+	var p *payment.Payment
+	var a *payment.Attempt
+	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
+		p, a, err = s.rules.Resend(ctx, tx, paymentID)
+		return err
+	}); err != nil || a == nil {
+		return false, err
+	}
+	// A shutdown must not cut off the result. This ends before the next lookup of
+	// the attempt, which would replace it.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerTimeout+storeTimeout)
+	defer cancel()
+	ctx = telemetry.With(ctx, "attempt_id", a.ID)
+	result := s.send(ctx, p, a, "")
+	if result.TransactionID == "" || result.TransactionID != a.TransactionID {
+		slog.WarnContext(ctx, "the code of a found payment is lost", "answer", result.Status, "other_payment", result.TransactionID != "")
+		return false, nil
+	}
+	slog.InfoContext(ctx, "sent the create again to get the code")
+	return true, pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		_, err := s.rules.Record(ctx, tx, a.ReferenceID, result)
+		return err
+	})
 }
 
 // lookupOne stores what the provider knows about one attempt.
@@ -128,8 +169,11 @@ func (s *service) lookupOne(ctx context.Context, l *payment.Lookup) error {
 		answers[0].Status = payment.Pending
 	}
 	if l.Status != payment.Sending {
-		found, err := s.find(ctx, l.Provider, l.Method, l.ReferenceID)
+		found, err := s.find(ctx, l.Provider, l.Method, l.ReferenceID, l.TransactionID)
 		switch {
+		case errors.Is(err, errUnknownStatus) && l.Method == "OVO" && l.Provider == "DOKU" && time.Since(l.ExpiresAt) > s.rules.Grace:
+			// DOKU never tells more about code 68 (E55).
+			answers[0].Status = payment.Expired
 		case err != nil:
 			slog.WarnContext(ctx, "the provider gave no answer to a lookup", "err", err)
 		case len(found) == 0:
@@ -153,25 +197,28 @@ func (s *service) lookupOne(ctx context.Context, l *payment.Lookup) error {
 	})
 }
 
+var errUnknownStatus = errors.New("the provider has a status that we do not know")
+
 // find returns what the provider knows about a reference. An empty result means
 // that the provider does not know it.
-func (s *service) find(ctx context.Context, provider, method, referenceID string) ([]payment.Answer, error) {
+func (s *service) find(ctx context.Context, provider, method, referenceID, transactionID string) ([]payment.Answer, error) {
 	ctx, cancel := context.WithTimeout(ctx, findTimeout)
 	defer cancel()
 	res, err := s.provider.FindTransactions(ctx, &providerv1.FindTransactionsRequest{
 		Provider: commonv1.Provider(commonv1.Provider_value["PROVIDER_"+provider]), Method: commonv1.Method(commonv1.Method_value["METHOD_"+method]), ReferenceId: referenceID,
+		ProviderTransactionId: transactionID,
 	})
 	if err != nil {
 		return nil, err
 	}
 	answers := toAnswers(res.GetTransactions())
 	if len(answers) == 0 && len(res.GetTransactions()) > 0 {
-		return nil, errors.New("the provider has a status that we do not know")
+		return nil, errUnknownStatus
 	}
 	return answers, nil
 }
 
-// replace gives the customer a new code if the last attempt is lost. The old
+// replace gives the customer another attempt if the last one is lost. The old
 // attempt stays, because it may still turn out to be paid.
 func (s *service) replace(ctx context.Context, paymentID string) error {
 	provider := ""

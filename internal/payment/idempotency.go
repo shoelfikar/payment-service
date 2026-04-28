@@ -14,6 +14,7 @@ import (
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	paymentv1 "github.com/shoelfikar/payment-shared/gen/payment/v1"
+	"github.com/shoelfikar/payment-shared/kit/support"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
 )
 
@@ -32,7 +33,9 @@ type Key struct {
 
 // Begin decides what a create request does. It returns either the answer, or a
 // payment whose newest attempt the caller must send after tx is committed.
-// n.Attempt.Provider may be empty, and then Begin may return ErrNoProvider.
+// It returns both if the provider first waits for the customer, so that the
+// merchant does not wait too. n.Attempt.Provider may be empty, and then Begin
+// may return ErrNoProvider.
 func (r Rules) Begin(ctx context.Context, tx pgx.Tx, k Key, n New) (answer *paymentv1.CreatePaymentResponse, send *Payment, err error) {
 	var paymentID string
 	var hash, stored []byte
@@ -52,12 +55,15 @@ func (r Rules) Begin(ctx context.Context, tx pgx.Tx, k Key, n New) (answer *paym
 		if tag.RowsAffected() == 0 {
 			return r.Begin(ctx, tx, k, n)
 		}
-		p, err := r.Create(ctx, tx, n)
-		return nil, p, err
+		if send, err = r.Create(ctx, tx, n); err == nil && send.last().Waits() {
+			answer, err = storeAnswer(ctx, tx, k, send)
+		}
+		return answer, send, err
 	}
 	if err != nil {
 		return nil, nil, err
 	}
+	// The hash covers the path, so it also differs for the key of a refund.
 	if !bytes.Equal(hash, k.Hash) {
 		return nil, nil, ErrKeyReused
 	}
@@ -71,7 +77,7 @@ func (r Rules) Begin(ctx context.Context, tx pgx.Tx, k Key, n New) (answer *paym
 		return nil, nil, err
 	}
 	switch a := p.last(); {
-	case a.Status == Sending && now.Before(a.CreatedAt.Add(r.SendTimeout)):
+	case a.Status == Sending && now.Before(a.CreatedAt.Add(r.sendTimeout(a))):
 		return nil, nil, ErrInProgress
 	case a.Status == Sending:
 		// The process that sent it is gone. It may have reached the provider.
@@ -84,7 +90,10 @@ func (r Rules) Begin(ctx context.Context, tx pgx.Tx, k Key, n New) (answer *paym
 			return nil, nil, ErrNoProvider
 		}
 		n.Attempt.TTL = p.ExpiresAt.Sub(now)
-		return nil, p, r.add(ctx, tx, p, n.Attempt, now)
+		if err = r.add(ctx, tx, p, n.Attempt, now); err == nil && p.last().Waits() {
+			answer, err = storeAnswer(ctx, tx, k, p)
+		}
+		return answer, p, err
 	}
 	answer, err = storeAnswer(ctx, tx, k, p)
 	return answer, nil, err
@@ -95,7 +104,14 @@ func (r Rules) Begin(ctx context.Context, tx pgx.Tx, k Key, n New) (answer *paym
 // attempt may follow.
 func (r Rules) Finish(ctx context.Context, tx pgx.Tx, k Key, referenceID string, ans Answer) (*paymentv1.CreatePaymentResponse, error) {
 	p, err := r.Record(ctx, tx, referenceID, ans)
-	if err != nil || p.last().Reason == NotSent {
+	if err != nil {
+		return nil, err
+	}
+	if a := p.last(); a.Reason == NotSent {
+		if a.Waits() {
+			// Begin stored an answer too early. Without it, the same key can try again.
+			_, err = tx.Exec(ctx, `UPDATE idempotency_keys SET answer = NULL WHERE merchant_id = $1 AND key = $2`, k.MerchantID, k.Key)
+		}
 		return nil, err
 	}
 	return storeAnswer(ctx, tx, k, p)
@@ -108,17 +124,24 @@ func storeAnswer(ctx context.Context, tx pgx.Tx, k Key, p *Payment) (*paymentv1.
 	if err != nil {
 		return nil, err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE idempotency_keys SET answer = $3 WHERE merchant_id = $1 AND key = $2 AND answer IS NULL`, k.MerchantID, k.Key, b)
+	first, b, err := keepAnswer(ctx, tx, k, b)
 	if err != nil {
 		return nil, err
 	}
-	if tag.RowsAffected() > 0 {
+	if first {
 		return &paymentv1.CreatePaymentResponse{Payment: answer}, nil
 	}
-	if err := tx.QueryRow(ctx, `SELECT answer FROM idempotency_keys WHERE merchant_id = $1 AND key = $2`, k.MerchantID, k.Key).Scan(&b); err != nil {
-		return nil, err
-	}
 	return replay(b)
+}
+
+// keepAnswer stores the answer if it is the first, and returns the first one.
+func keepAnswer(ctx context.Context, tx pgx.Tx, k Key, answer []byte) (first bool, stored []byte, err error) {
+	tag, err := tx.Exec(ctx, `UPDATE idempotency_keys SET answer = $3 WHERE merchant_id = $1 AND key = $2 AND answer IS NULL`, k.MerchantID, k.Key, answer)
+	if err != nil || tag.RowsAffected() > 0 {
+		return true, answer, err
+	}
+	err = tx.QueryRow(ctx, `SELECT answer FROM idempotency_keys WHERE merchant_id = $1 AND key = $2`, k.MerchantID, k.Key).Scan(&stored)
+	return false, stored, err
 }
 
 func replay(stored []byte) (*paymentv1.CreatePaymentResponse, error) {
@@ -156,7 +179,13 @@ func (p *Payment) Proto() *paymentv1.Payment {
 		if a.UnknownAt != nil {
 			attempt.UnknownAt = timestamppb.New(*a.UnknownAt)
 		}
+		if support.Refunds(attempt.Provider, attempt.Method) && !a.HandledOutside {
+			attempt.RefundableIdr, _ = p.left(a)
+		}
 		out.Attempts = append(out.Attempts, attempt)
+	}
+	for _, f := range p.Refunds {
+		out.Refunds = append(out.Refunds, f.Proto())
 	}
 	return out
 }

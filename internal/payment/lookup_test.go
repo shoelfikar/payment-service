@@ -37,6 +37,9 @@ func TestLookupTimes(t *testing.T) {
 	if got := times(&Attempt{Status: Sending, CreatedAt: start}, 1); !slices.Equal(got, []time.Duration{30 * time.Second}) {
 		t.Errorf("sending: %v", got)
 	}
+	if got := times(&Attempt{Status: Sending, CreatedAt: start, Method: "OVO", Provider: "DOKU"}, 1); !slices.Equal(got, []time.Duration{110 * time.Second}) {
+		t.Errorf("sending to OVO at DOKU: %v", got)
+	}
 	pending := &Attempt{Status: Pending, CreatedAt: start, ExpiresAt: start.Add(2*m + time.Second)}
 	want = []time.Duration{m, 2 * m, 3 * m, time.Hour + 3*m}
 	if got := times(pending, len(want)); !slices.Equal(got, want) {
