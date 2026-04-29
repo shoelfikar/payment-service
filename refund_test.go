@@ -50,6 +50,7 @@ type bank struct {
 	refuse bool  // a create makes nothing
 	hidden bool  // the list is empty
 	noID   bool
+	off    bool  // new refunds are switched off
 	down   error // of the list
 	delay  time.Duration
 	sent   int
@@ -71,7 +72,7 @@ func (b *bank) find(r *providerv1.FindRefundsRequest) (*providerv1.FindRefundsRe
 	if b.noID {
 		return &providerv1.FindRefundsResponse{}, nil
 	}
-	out := &providerv1.FindRefundsResponse{ProviderPaymentId: "py-1"}
+	out := &providerv1.FindRefundsResponse{ProviderPaymentId: "py-1", NewRefundsOff: b.off}
 	if !b.hidden {
 		out.Refunds = proto.CloneOf(&providerv1.FindRefundsResponse{Refunds: b.list}).GetRefunds()
 	}
@@ -498,6 +499,30 @@ func TestRefunds(t *testing.T) {
 		wantRefused(t, err, codes.FailedPrecondition, cannot)
 		if b.sent != 0 || keys(t, id) != 0 {
 			t.Error("stored or sent")
+		}
+	})
+
+	t.Run("new refunds are switched off", func(t *testing.T) {
+		s, b, id := paid(t, "off", 10_000)
+		first, err := s.CreateRefund(t.Context(), ask(id, "first", 3000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.off = true
+		b.settle(refundSucceeded)
+		_, err = s.CreateRefund(t.Context(), ask(id, "second", 3000))
+		wantRefused(t, err, codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_REFUNDS_OFF)
+		if b.sent != 1 || keys(t, id) != 1 {
+			t.Error("stored or sent")
+		}
+		// The one from before still gets its result, and its key still its answer.
+		want(t, id, "SUCCEEDED 3000")
+		if again, err := s.CreateRefund(t.Context(), ask(id, "first", 3000)); err != nil || !again.GetReplayed() || again.GetRefund().GetId() != first.GetRefund().GetId() {
+			t.Errorf("the same key: %v, %v", again, err)
+		}
+		b.off = false
+		if _, err := s.CreateRefund(t.Context(), ask(id, "second", 3000)); err != nil || b.sent != 2 {
+			t.Errorf("switched on again: %v", err)
 		}
 	})
 

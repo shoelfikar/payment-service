@@ -149,6 +149,15 @@ func (p *provider) FindTransactions(_ context.Context, r *providerv1.FindTransac
 
 type client struct{ *provider }
 
+// payment-service never makes these two calls.
+func (client) ListRoutes(context.Context, *providerv1.ListRoutesRequest, ...grpc.CallOption) (*providerv1.ListRoutesResponse, error) {
+	panic("not for payment-service")
+}
+
+func (client) UpdateRoutes(context.Context, *providerv1.UpdateRoutesRequest, ...grpc.CallOption) (*providerv1.UpdateRoutesResponse, error) {
+	panic("not for payment-service")
+}
+
 // limited fails a call that could wait forever.
 func limited(ctx context.Context) error {
 	if _, ok := ctx.Deadline(); !ok {
