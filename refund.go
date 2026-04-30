@@ -73,7 +73,7 @@ func (s *service) refund(ctx context.Context, key payment.Key, r interface {
 	ctx, span := inPaymentTrace(ctx, "refund", p.Traceparent)
 	defer span.End()
 
-	answers, providerPaymentID, err := s.findRefunds(ctx, a)
+	answers, providerPaymentID, off, err := s.findRefunds(ctx, a)
 	if status.Code(err) == codes.FailedPrecondition {
 		return nil, s.explain(ctx, "", "", payment.ErrNotRefundable)
 	}
@@ -88,6 +88,9 @@ func (s *service) refund(ctx context.Context, key payment.Key, r interface {
 	// there after all. This stays stored even if the new refund is refused.
 	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error { return s.rules.RecordRefundList(ctx, tx, p.ID, a.ID, answers) }); err != nil {
 		return nil, s.explain(ctx, "", "", err)
+	}
+	if off {
+		return nil, refuse(codes.FailedPrecondition, paymentv1.ErrorReason_ERROR_REASON_REFUNDS_OFF, "an admin switched these refunds off")
 	}
 
 	var f *payment.Refund
@@ -141,8 +144,8 @@ func (s *service) sendRefund(ctx context.Context, a *payment.Attempt, f *payment
 
 // findRefunds returns what the provider knows about the refunds of an attempt, and
 // the ID that a new refund needs. The ID is empty if the provider has none yet,
-// and then there is no list either.
-func (s *service) findRefunds(ctx context.Context, a *payment.Attempt) (answers []payment.RefundAnswer, providerPaymentID string, err error) {
+// and then there is no list either. off means that new refunds are switched off.
+func (s *service) findRefunds(ctx context.Context, a *payment.Attempt) (answers []payment.RefundAnswer, providerPaymentID string, off bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, findTimeout)
 	defer cancel()
 	res, err := s.provider.FindRefunds(ctx, &providerv1.FindRefundsRequest{
@@ -156,7 +159,7 @@ func (s *service) findRefunds(ctx context.Context, a *payment.Attempt) (answers 
 		ans, _ := toRefundAnswer(f)
 		answers = append(answers, ans)
 	}
-	return answers, res.GetProviderPaymentId(), err
+	return answers, res.GetProviderPaymentId(), res.GetNewRefundsOff(), err
 }
 
 // toRefundAnswer is false for a status that we do not know.
@@ -180,7 +183,7 @@ func (s *service) refundEvent(ctx context.Context, provider, referenceID string)
 	ctx = telemetry.With(telemetry.With(ctx, "payment_id", p.ID), "attempt_id", a.ID)
 	ctx, span := inPaymentTrace(ctx, "check refund webhook", p.Traceparent)
 	defer span.End()
-	answers, _, err := s.findRefunds(ctx, a)
+	answers, _, _, err := s.findRefunds(ctx, a)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +223,7 @@ func (s *service) refundLookup(ctx context.Context, l *payment.RefundLookup) err
 			return err
 		}
 	}
-	list, providerPaymentID, err := s.findRefunds(ctx, a)
+	list, providerPaymentID, _, err := s.findRefunds(ctx, a)
 	if err != nil || providerPaymentID == "" {
 		// This proves nothing. The next lookup has its time already.
 		slog.WarnContext(ctx, "the provider gave no list of refunds to a lookup", "err", err)
